@@ -1,0 +1,2 @@
+export const DEFAULT_DEMO_ADDRESS = '0x552008c0f6870c2f77e5cC1d2eb9bdff03e30Ea0';
+export const DEFAULT_CHAIN_IDS = [1, 42161, 10];
