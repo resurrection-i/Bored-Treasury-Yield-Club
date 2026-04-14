@@ -1,18 +1,15 @@
-import {createConfig, http} from 'wagmi';
-import {arbitrum, base, bsc, mainnet, optimism, polygon} from 'wagmi/chains';
-import {injected} from 'wagmi/connectors';
+import { createConfig, http } from 'wagmi';
+import { base } from 'wagmi/chains';
+import { injected } from 'wagmi/connectors';
 
-export const supportedChains = [mainnet, arbitrum, optimism, base, polygon, bsc] as const;
+const baseRpcUrl = (import.meta.env.VITE_BASE_RPC_URL as string | undefined)?.trim() || 'https://base-mainnet.g.alchemy.com/v2/EXswFH5_j9farfwT0tI93';
+
+export const supportedChains = [base] as const;
 
 export const wagmiConfig = createConfig({
   chains: supportedChains,
   connectors: [injected()],
   transports: {
-    [mainnet.id]: http(),
-    [arbitrum.id]: http(),
-    [optimism.id]: http(),
-    [base.id]: http(),
-    [polygon.id]: http(),
-    [bsc.id]: http(),
+    [base.id]: http(baseRpcUrl),
   },
 });

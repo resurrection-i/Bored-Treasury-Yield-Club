@@ -110,3 +110,24 @@ Notes:
 npm run build
 npx wrangler pages deploy dist --project-name lifi-jese1357-frontend --branch main --commit-dirty=true
 ```
+## 8. Onchain Execution Toolkit
+
+This repository now also includes the Fullstack-A chain execution layer under `onchain/`.
+
+Useful commands:
+```bash
+npm run quote
+npm run safe:propose
+npm run safe:execute -- <safeTxHash>
+npm run demo:onchain
+npm run check:onchain
+npm run build:onchain
+```
+
+Supporting docs:
+- `docs/onchain/module-a-delivery.md`
+- `docs/onchain/osnap-uma-runbook.md`
+
+Notes:
+- These scripts use root-level environment variables from `.env`.
+- The frontend/API app can continue using `.env.local` if desired, but the onchain scripts expect Safe and LI.FI execution values to be available in `.env`.

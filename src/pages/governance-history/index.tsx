@@ -1,4 +1,4 @@
-import {useMemo, useState} from 'react';
+import {useEffect, useMemo, useState} from 'react';
 import {ArrowRight, History, Landmark} from 'lucide-react';
 import {Link} from 'react-router-dom';
 import {GlassPanel} from '@/components/aurora/GlassPanel';
@@ -6,9 +6,11 @@ import {PageHeader} from '@/components/aurora/PageHeader';
 import {EmptyState} from '@/components/feedback/EmptyState';
 import {ErrorState} from '@/components/feedback/ErrorState';
 import {LoadingState} from '@/components/feedback/LoadingState';
-import {useLifiStatus} from '@/features/lifi/api/hooks';
+import {useCreateTreasuryAutomationProposal, useLifiStatus} from '@/features/lifi/api/hooks';
+import {markGovernanceBridgePassed, readGovernanceBridgeRecord, readLastAutomationResult, writeLastAutomationResult, type GovernanceBridgeRecord, type StoredAutomationResult} from '@/lib/governance/bridge';
+import {getSnapshotProposalStatus, type SnapshotProposalStatusResponse} from '@/lib/snapshot/client';
 import type {StatusQuery} from '@/features/lifi/model/types';
-import {shortenAddress} from '@/lib/utils';
+import {formatPercent, shortenAddress} from '@/lib/utils';
 
 interface GovernanceProposal {
   id: string;
@@ -84,6 +86,33 @@ const OPERATIONAL_LOGS: OperationalLogItem[] = [
 
 export function GovernanceHistoryPage() {
   const [txHash, setTxHash] = useState('');
+  const [governanceRecord, setGovernanceRecord] = useState<GovernanceBridgeRecord | null>(null);
+  const [lastAutomation, setLastAutomation] = useState<StoredAutomationResult | null>(null);
+  const [snapshotStatus, setSnapshotStatus] = useState<SnapshotProposalStatusResponse['status'] | null>(null);
+  const [isCheckingStatus, setIsCheckingStatus] = useState(false);
+  const [statusError, setStatusError] = useState<string>();
+  const automationMutation = useCreateTreasuryAutomationProposal();
+
+  useEffect(() => {
+    setGovernanceRecord(readGovernanceBridgeRecord());
+    setLastAutomation(readLastAutomationResult());
+  }, []);
+
+  const safeProposal = automationMutation.data?.data.proposal ?? lastAutomation?.proposal;
+  const hasSafeProposal = Boolean(safeProposal?.safeTxHash);
+  const snapshotProposalUrl = useMemo(() => {
+    if (!governanceRecord?.proposalId || !governanceRecord.proposalSpace) {
+      return null;
+    }
+
+    return `https://testnet.snapshot.org/#/${governanceRecord.proposalSpace}/proposal/${governanceRecord.proposalId}`;
+  }, [governanceRecord?.proposalId, governanceRecord?.proposalSpace]);
+  const safeAppUrl = useMemo(() => {
+    if (!safeProposal?.safeAddress) {
+      return null;
+    }
+    return `https://app.safe.global/home?safe=base:${safeProposal.safeAddress}`;
+  }, [safeProposal?.safeAddress]);
 
   const statusQueryInput = useMemo<StatusQuery>(
     () => ({
@@ -95,12 +124,84 @@ export function GovernanceHistoryPage() {
   const statusQuery = useLifiStatus(statusQueryInput, Boolean(statusQueryInput.txHash));
   const status = statusQuery.data?.data;
 
+  const createSafeProposal = async (record: GovernanceBridgeRecord) => {
+    const result = await automationMutation.mutateAsync({
+      safePayload: record.safePayload,
+      trigger: record.trigger,
+    });
+
+    writeLastAutomationResult(result.data);
+    setLastAutomation(result.data);
+    return result;
+  };
+
+  const markPassedAndCreateSafeProposal = async () => {
+    if (!governanceRecord) {
+      return;
+    }
+
+    if (governanceRecord.status !== 'passed') {
+      const passedRecord = markGovernanceBridgePassed();
+      if (!passedRecord) {
+        return;
+      }
+
+      setGovernanceRecord(passedRecord);
+      await createSafeProposal(passedRecord);
+      return;
+    }
+
+    await createSafeProposal(governanceRecord);
+  };
+
+  useEffect(() => {
+    if (!governanceRecord?.proposalId || hasSafeProposal) {
+      return;
+    }
+
+    let cancelled = false;
+
+    const checkStatus = async () => {
+      try {
+        setIsCheckingStatus(true);
+        setStatusError(undefined);
+        const response = await getSnapshotProposalStatus(governanceRecord.proposalId ?? '');
+        if (cancelled) {
+          return;
+        }
+
+        setSnapshotStatus(response.status);
+        if (response.status.passedByRule) {
+          await markPassedAndCreateSafeProposal();
+        }
+      } catch (error) {
+        if (!cancelled) {
+          setStatusError(error instanceof Error ? error.message : 'Failed to read Snapshot votes');
+        }
+      } finally {
+        if (!cancelled) {
+          setIsCheckingStatus(false);
+        }
+      }
+    };
+
+    void checkStatus();
+    const timer = window.setInterval(() => {
+      void checkStatus();
+    }, 15_000);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [governanceRecord?.proposalId, governanceRecord?.status, hasSafeProposal]);
+
   return (
     <div className="space-y-8">
       <PageHeader
         eyebrow="Governance"
         title="Governance & History"
-        description="Prototype-first governance board with active proposals and operational timeline."
+        description="Move from submitted Snapshot proposal to governance-approved Safe execution."
         actions={
           <>
             <Link to="/history" className="aurora-button-secondary px-4 py-2 text-sm">
@@ -112,6 +213,135 @@ export function GovernanceHistoryPage() {
           </>
         }
       />
+
+      {governanceRecord ? (
+        <GlassPanel className="space-y-4 p-6 md:p-8">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <p className="aurora-kicker">Governance Bridge</p>
+              <h2 className="mt-2 text-xl font-extrabold text-slate-900">{governanceRecord.proposalTitle}</h2>
+              <p className="mt-2 text-sm font-medium text-on-surface-variant">
+                Snapshot proposal {shortenAddress(governanceRecord.proposalId)} in {governanceRecord.proposalSpace || 'configured space'}
+              </p>
+            </div>
+            <span className={`rounded-full px-3 py-1 text-xs font-bold uppercase tracking-[0.16em] ${governanceRecord.status === 'passed' ? 'bg-emerald-600 text-white' : 'bg-amber-100 text-amber-800'}`}>
+              {governanceRecord.status === 'passed' ? 'Governance Passed' : 'Submitted'}
+            </span>
+          </div>
+
+          <div className="grid gap-3 md:grid-cols-4">
+            <div className="rounded-2xl bg-white/45 p-4">
+              <p className="text-[11px] font-black uppercase tracking-[0.16em] text-slate-500">Current APY</p>
+              <p className="mt-2 text-sm font-bold text-slate-900">{formatPercent(governanceRecord.trigger.currentApy)}</p>
+            </div>
+            <div className="rounded-2xl bg-white/45 p-4">
+              <p className="text-[11px] font-black uppercase tracking-[0.16em] text-slate-500">Target APY</p>
+              <p className="mt-2 text-sm font-bold text-emerald-700">{formatPercent(governanceRecord.trigger.targetApy)}</p>
+            </div>
+            <div className="rounded-2xl bg-white/45 p-4">
+              <p className="text-[11px] font-black uppercase tracking-[0.16em] text-slate-500">Spread</p>
+              <p className="mt-2 text-sm font-bold text-slate-900">{formatPercent(governanceRecord.trigger.spread)}</p>
+            </div>
+            <div className="rounded-2xl bg-white/45 p-4">
+              <p className="text-[11px] font-black uppercase tracking-[0.16em] text-slate-500">Target Venue</p>
+              <p className="mt-2 text-sm font-bold text-slate-900">{governanceRecord.trigger.targetLabel || '--'}</p>
+            </div>
+          </div>
+
+          {snapshotStatus ? (
+            <div className="grid gap-3 md:grid-cols-4">
+              <div className="rounded-2xl bg-white/45 p-4">
+                <p className="text-[11px] font-black uppercase tracking-[0.16em] text-slate-500">Snapshot State</p>
+                <p className="mt-2 text-sm font-bold text-slate-900">{snapshotStatus.state}</p>
+              </div>
+              <div className="rounded-2xl bg-white/45 p-4">
+                <p className="text-[11px] font-black uppercase tracking-[0.16em] text-slate-500">For</p>
+                <p className="mt-2 text-sm font-bold text-emerald-700">{snapshotStatus.votes.for} / {governanceRecord.approvalRule?.requiredForVotes ?? 2}</p>
+              </div>
+              <div className="rounded-2xl bg-white/45 p-4">
+                <p className="text-[11px] font-black uppercase tracking-[0.16em] text-slate-500">Against</p>
+                <p className="mt-2 text-sm font-bold text-slate-900">{snapshotStatus.votes.against}</p>
+              </div>
+              <div className="rounded-2xl bg-white/45 p-4">
+                <p className="text-[11px] font-black uppercase tracking-[0.16em] text-slate-500">Auto Rule</p>
+                <p className="mt-2 text-sm font-bold text-slate-900">{snapshotStatus.passedByRule ? 'Passed' : 'Waiting for 2 For votes'}</p>
+              </div>
+            </div>
+          ) : null}
+
+          <div className="flex flex-wrap gap-3">
+            {snapshotProposalUrl ? (
+              <a
+                href={snapshotProposalUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="aurora-button-secondary px-4 py-2 text-sm"
+              >
+                Open in Snapshot
+              </a>
+            ) : null}
+            {safeAppUrl ? (
+              <a
+                href={safeAppUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="aurora-button-secondary px-4 py-2 text-sm"
+              >
+                Open Safe
+              </a>
+            ) : null}
+            <button
+              type="button"
+              className="aurora-button-primary px-4 py-2 text-sm"
+              onClick={() => void markPassedAndCreateSafeProposal()}
+              disabled={automationMutation.isPending || hasSafeProposal}
+            >
+              {automationMutation.isPending ? 'Creating Safe proposal...' : hasSafeProposal ? 'Safe proposal created' : governanceRecord.status === 'passed' ? 'Retry Safe proposal' : 'Mark as Passed'}
+            </button>
+            <button
+              type="button"
+              className="aurora-button-secondary px-4 py-2 text-sm"
+              onClick={() => governanceRecord?.proposalId ? void getSnapshotProposalStatus(governanceRecord.proposalId).then((response) => { setSnapshotStatus(response.status); setStatusError(undefined); }).catch((error) => setStatusError(error instanceof Error ? error.message : 'Failed to read Snapshot votes')) : undefined}
+              disabled={!governanceRecord.proposalId || isCheckingStatus}
+            >
+              {isCheckingStatus ? 'Checking Snapshot...' : 'Refresh Snapshot Votes'}
+            </button>
+            <Link to="/history" className="aurora-button-secondary px-4 py-2 text-sm">
+              Open Execution Result
+            </Link>
+          </div>
+
+          {safeProposal?.safeTxHash ? (
+            <div className="rounded-2xl border border-emerald-200/70 bg-emerald-50/90 p-4">
+              <p className="text-xs font-black uppercase tracking-[0.16em] text-emerald-700">Pending Safe Proposal Created</p>
+              <p className="mt-2 text-sm font-bold text-slate-900">{safeProposal.safeTxHash}</p>
+              <p className="mt-2 text-xs font-medium text-slate-600">
+                Step 3 complete: governance approved and Safe is now collecting signer confirmations.
+              </p>
+              <div className="mt-3 flex flex-wrap gap-3">
+                {safeAppUrl ? (
+                  <a href={safeAppUrl} target="_blank" rel="noreferrer" className="aurora-button-primary px-4 py-2 text-sm">
+                    Open Safe Proposal
+                  </a>
+                ) : null}
+                <Link to="/history" className="aurora-button-secondary px-4 py-2 text-sm">
+                  Open Execution Result
+                </Link>
+              </div>
+            </div>
+          ) : null}
+
+          {automationMutation.error ? (
+            <p className="text-sm font-semibold text-error">
+              {automationMutation.error instanceof Error ? automationMutation.error.message : 'Failed to create Safe proposal'}
+            </p>
+          ) : null}
+
+          {statusError ? (
+            <p className="text-sm font-semibold text-error">{statusError}</p>
+          ) : null}
+        </GlassPanel>
+      ) : null}
 
       <div className="grid gap-6 lg:grid-cols-[1.2fr_0.8fr]">
         <div className="space-y-6">

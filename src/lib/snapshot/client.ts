@@ -30,6 +30,32 @@ export interface SnapshotCreateResponse {
   hubUrl: string;
 }
 
+export interface SnapshotProposalStatusResponse {
+  ok: boolean;
+  status: {
+    proposalId: string;
+    title: string;
+    state: string;
+    choices: string[];
+    scores: number[];
+    scoresTotal: number;
+    end: number;
+    votes: {
+      total: number;
+      for: number;
+      against: number;
+      abstain: number;
+    };
+    passedByRule: boolean;
+    rawVotes: Array<{
+      voter: string;
+      choice: number | string;
+      vp?: number;
+      created?: number;
+    }>;
+  };
+}
+
 interface SnapshotErrorBody {
   ok?: boolean;
   code?: string;
@@ -79,4 +105,8 @@ export function createSnapshotProposal(payload: SnapshotProposalPayload) {
 
 export function getSnapshotHealth() {
   return requestSnapshot<Record<string, unknown>>('/api/snapshot/health');
+}
+
+export function getSnapshotProposalStatus(proposalId: string) {
+  return requestSnapshot<SnapshotProposalStatusResponse>(`/api/snapshot/proposals/${encodeURIComponent(proposalId)}/status`);
 }

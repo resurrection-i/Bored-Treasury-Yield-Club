@@ -1,4 +1,4 @@
-import {LIFI_BASE_URL, LIFI_REQUEST_TIMEOUT_MS} from './config';
+import {API_BASE_URL, LIFI_BASE_URL, LIFI_REQUEST_TIMEOUT_MS} from './config';
 import type {
   ChainsResponse,
   ConnectionsQuery,
@@ -11,8 +11,13 @@ import type {
   RoutesResponse,
   StatusQuery,
   StatusResponse,
+  TreasuryAutomationProposalRequest,
+  TreasuryAutomationProposalResponse,
+  TreasuryReportResponse,
   ToolsResponse,
   TokensResponse,
+  EarnVaultsQuery,
+  EarnVaultsResponse,
 } from '@/features/lifi/model/types';
 
 export class LifiError extends Error {
@@ -124,6 +129,44 @@ async function request<T>(path: string, init?: RequestInit): Promise<LifiApiResp
   }
 }
 
+async function requestApi<T>(path: string, init?: RequestInit): Promise<LifiApiResponse<T>> {
+  const controller = new AbortController();
+  const timeoutId = window.setTimeout(() => controller.abort(), LIFI_REQUEST_TIMEOUT_MS);
+
+  try {
+    const response = await fetch(`${API_BASE_URL}${path}`, {
+      ...init,
+      signal: controller.signal,
+      headers: {
+        accept: 'application/json',
+        ...(init?.headers ?? {}),
+      },
+    });
+
+    const payload = await response.json().catch(() => ({}));
+
+    if (!response.ok) {
+      throw normalizeError(response.status, payload, {});
+    }
+
+    return {data: payload as T, rate: {}};
+  } catch (error) {
+    if (error instanceof LifiError) {
+      throw error;
+    }
+
+    if (error instanceof DOMException && error.name === 'AbortError') {
+      throw new LifiError('The API request timed out. Please retry.', 504, {
+        retriable: true,
+      });
+    }
+
+    throw new LifiError(error instanceof Error ? error.message : 'Unknown API request failure');
+  } finally {
+    window.clearTimeout(timeoutId);
+  }
+}
+
 export const lifiApi = {
   getChains() {
     return request<ChainsResponse>('/chains');
@@ -151,5 +194,20 @@ export const lifiApi = {
   },
   getTools(chains?: Array<number | string>) {
     return request<ToolsResponse>(`/tools${toQuery({chains})}`);
+  },
+  getEarnVaults(query: EarnVaultsQuery) {
+    return request<EarnVaultsResponse>(`/earn/vaults${toQuery(query as unknown as Record<string, unknown>)}`);
+  },
+  getTreasuryReport(address?: string) {
+    return requestApi<TreasuryReportResponse>(`/treasury/report${toQuery({address})}`);
+  },
+  createTreasuryAutomationProposal(payload: TreasuryAutomationProposalRequest) {
+    return requestApi<TreasuryAutomationProposalResponse>('/treasury/automation/proposals', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+    });
   },
 };

@@ -1,4 +1,4 @@
-import {useMemo, useState} from 'react';
+import {useEffect, useMemo, useState} from 'react';
 import {ArrowRight, ExternalLink} from 'lucide-react';
 import {Link} from 'react-router-dom';
 import {GlassPanel} from '@/components/aurora/GlassPanel';
@@ -6,8 +6,9 @@ import {PageHeader} from '@/components/aurora/PageHeader';
 import {ErrorState} from '@/components/feedback/ErrorState';
 import {LoadingState} from '@/components/feedback/LoadingState';
 import {useLifiStatus} from '@/features/lifi/api/hooks';
+import {readLastAutomationResult, type StoredAutomationResult} from '@/lib/governance/bridge';
 import type {StatusQuery} from '@/features/lifi/model/types';
-import {formatCurrency, parseNumeric, shortenAddress} from '@/lib/utils';
+import {formatCurrency, formatPercent, parseNumeric, shortenAddress} from '@/lib/utils';
 
 interface TimelineItem {
   id: string;
@@ -56,6 +57,11 @@ export function HistoryPage() {
   const [fromChain, setFromChain] = useState('');
   const [toChain, setToChain] = useState('');
   const [bridge, setBridge] = useState('');
+  const [lastAutomation, setLastAutomation] = useState<StoredAutomationResult | null>(null);
+
+  useEffect(() => {
+    setLastAutomation(readLastAutomationResult());
+  }, []);
 
   const query = useMemo<StatusQuery>(
     () => ({
@@ -69,6 +75,11 @@ export function HistoryPage() {
 
   const statusQuery = useLifiStatus(query, Boolean(query.txHash));
   const status = statusQuery.data?.data;
+  const safeAppUrl = lastAutomation?.proposal?.safeAddress
+    ? `https://app.safe.global/home?safe=base:${lastAutomation.proposal.safeAddress}`
+    : null;
+  const txExplorerUrl = status?.sending?.txLink || (query.txHash ? `https://basescan.org/tx/${query.txHash}` : null);
+  const lifiExplorerUrl = status?.lifiExplorerLink || null;
 
   const timeline: TimelineItem[] = status
     ? [
@@ -86,10 +97,56 @@ export function HistoryPage() {
   return (
     <div className="space-y-8">
       <PageHeader
-        eyebrow="History"
-        title="Execution History"
-        description="Prototype timeline with live LI.FI status lookup for a transaction hash."
+        eyebrow="Execution Result"
+        title="Execution & Governance Result"
+        description="Review the latest pending Safe proposal, then inspect LI.FI execution status when a transaction hash is available."
       />
+
+      {lastAutomation?.proposal?.safeTxHash ? (
+        <GlassPanel className="space-y-4 p-6 md:p-8">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <p className="aurora-kicker">Latest Automation Outcome</p>
+              <h2 className="mt-2 text-xl font-extrabold text-slate-900">Pending Safe proposal created</h2>
+              <p className="mt-2 text-sm font-medium text-on-surface-variant">
+                Safe {shortenAddress(lastAutomation.proposal.safeAddress)} is now collecting signatures for the next treasury move.
+              </p>
+            </div>
+            <span className="rounded-full bg-emerald-600 px-3 py-1 text-xs font-bold uppercase tracking-[0.16em] text-white">
+              Pending Signatures
+            </span>
+          </div>
+
+          <div className="grid gap-3 md:grid-cols-4">
+            <div className="rounded-2xl bg-white/45 p-4">
+              <p className="text-[11px] font-black uppercase tracking-[0.16em] text-slate-500">Safe Tx Hash</p>
+              <p className="mt-2 break-all text-sm font-bold text-slate-900">{lastAutomation.proposal.safeTxHash}</p>
+            </div>
+            <div className="rounded-2xl bg-white/45 p-4">
+              <p className="text-[11px] font-black uppercase tracking-[0.16em] text-slate-500">Current APY</p>
+              <p className="mt-2 text-sm font-bold text-slate-900">{formatPercent(lastAutomation.trigger?.currentApy)}</p>
+            </div>
+            <div className="rounded-2xl bg-white/45 p-4">
+              <p className="text-[11px] font-black uppercase tracking-[0.16em] text-slate-500">Target APY</p>
+              <p className="mt-2 text-sm font-bold text-emerald-700">{formatPercent(lastAutomation.trigger?.targetApy)}</p>
+            </div>
+            <div className="rounded-2xl bg-white/45 p-4">
+              <p className="text-[11px] font-black uppercase tracking-[0.16em] text-slate-500">Spread</p>
+              <p className="mt-2 text-sm font-bold text-slate-900">{formatPercent(lastAutomation.trigger?.spread)}</p>
+            </div>
+          </div>
+          <div className="flex flex-wrap gap-3">
+            {safeAppUrl ? (
+              <a href={safeAppUrl} target="_blank" rel="noreferrer" className="aurora-button-primary px-4 py-2 text-sm">
+                Open Safe
+              </a>
+            ) : null}
+            <Link to="/governance-history" className="aurora-button-secondary px-4 py-2 text-sm">
+              Open Governance Bridge
+            </Link>
+          </div>
+        </GlassPanel>
+      ) : null}
 
       <GlassPanel className="space-y-4 p-6 md:p-8">
         <div className="grid gap-4 md:grid-cols-2">
@@ -108,7 +165,7 @@ export function HistoryPage() {
               className="aurora-input mt-2"
               value={bridge}
               onChange={(event) => setBridge(event.target.value)}
-              placeholder="stargateV2"
+              placeholder="Leave empty for direct Safe / custom calls"
             />
           </label>
           <label className="text-sm font-bold text-slate-900">
@@ -117,7 +174,7 @@ export function HistoryPage() {
               className="aurora-input mt-2"
               value={fromChain}
               onChange={(event) => setFromChain(event.target.value)}
-              placeholder="42161"
+              placeholder="8453"
             />
           </label>
           <label className="text-sm font-bold text-slate-900">
@@ -126,10 +183,13 @@ export function HistoryPage() {
               className="aurora-input mt-2"
               value={toChain}
               onChange={(event) => setToChain(event.target.value)}
-              placeholder="10"
+              placeholder="8453"
             />
           </label>
         </div>
+        <p className="text-xs font-medium text-on-surface-variant">
+          For the current demo execution, use the Base transaction hash and set both chains to <span className="font-bold text-slate-900">8453</span>.
+        </p>
 
         {statusQuery.isPending ? <LoadingState title="Querying transfer status" lines={2} /> : null}
         {statusQuery.error ? (
@@ -145,9 +205,21 @@ export function HistoryPage() {
               From: <span className="font-bold text-slate-900">{shortenAddress(status.fromAddress)}</span> | To:{' '}
               <span className="font-bold text-slate-900">{shortenAddress(status.toAddress)}</span>
             </p>
-            <Link to={`/history/execution/${encodeURIComponent(query.txHash)}`} className="mt-3 inline-flex items-center gap-1 font-bold text-primary">
-              View execution detail <ArrowRight size={14} />
-            </Link>
+            <div className="mt-3 flex flex-wrap gap-3">
+              <Link to={`/history/execution/${encodeURIComponent(query.txHash)}`} className="inline-flex items-center gap-1 font-bold text-primary">
+                View execution detail <ArrowRight size={14} />
+              </Link>
+              {txExplorerUrl ? (
+                <a href={txExplorerUrl} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 font-bold text-primary">
+                  Open on BaseScan <ExternalLink size={14} />
+                </a>
+              ) : null}
+              {lifiExplorerUrl ? (
+                <a href={lifiExplorerUrl} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 font-bold text-primary">
+                  Open on LI.FI Scan <ExternalLink size={14} />
+                </a>
+              ) : null}
+            </div>
           </div>
         ) : null}
       </GlassPanel>
@@ -173,7 +245,37 @@ export function HistoryPage() {
 
       <GlassPanel className="p-6 md:p-8">
         <h3 className="text-lg font-extrabold text-slate-900">Explorer Links</h3>
-        <div className="mt-4 grid gap-3 md:grid-cols-2">
+        <div className="mt-4 grid gap-3 md:grid-cols-2 xl:grid-cols-4">
+          {safeAppUrl ? (
+            <a
+              href={safeAppUrl}
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-2 rounded-2xl bg-white/50 px-4 py-3 text-sm font-bold text-primary"
+            >
+              Open Safe <ExternalLink size={14} />
+            </a>
+          ) : null}
+          {txExplorerUrl ? (
+            <a
+              href={txExplorerUrl}
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-2 rounded-2xl bg-white/50 px-4 py-3 text-sm font-bold text-primary"
+            >
+              Open BaseScan <ExternalLink size={14} />
+            </a>
+          ) : null}
+          {lifiExplorerUrl ? (
+            <a
+              href={lifiExplorerUrl}
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-2 rounded-2xl bg-white/50 px-4 py-3 text-sm font-bold text-primary"
+            >
+              Open LI.FI Scan <ExternalLink size={14} />
+            </a>
+          ) : null}
           <Link to="/explorer/api" className="rounded-2xl bg-white/50 px-4 py-3 text-sm font-bold text-primary">
             Open API Explorer
           </Link>

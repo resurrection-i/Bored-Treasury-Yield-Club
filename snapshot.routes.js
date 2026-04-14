@@ -1,7 +1,39 @@
 import express from 'express';
-import {buildProposalPayload, createSnapshotProposal, readSnapshotConfig} from './snapshot.service.js';
+import {buildProposalPayload, createSnapshotProposal, getSnapshotProposalStatus, readSnapshotConfig} from './snapshot.service.js';
 
 const router = express.Router();
+
+function getSnapshotErrorCode(error, fallback) {
+  if (error && typeof error === 'object') {
+    if ('code' in error && typeof error.code === 'string' && error.code) {
+      return error.code;
+    }
+    if ('error' in error && typeof error.error === 'string' && error.error) {
+      return error.error.toUpperCase();
+    }
+  }
+  return fallback;
+}
+
+function getSnapshotErrorMessage(error, fallback) {
+  if (error instanceof Error && error.message) {
+    return error.message;
+  }
+
+  if (error && typeof error === 'object') {
+    if ('error_description' in error && typeof error.error_description === 'string' && error.error_description) {
+      return error.error_description;
+    }
+    if ('message' in error && typeof error.message === 'string' && error.message) {
+      return error.message;
+    }
+    if ('error' in error && typeof error.error === 'string' && error.error) {
+      return error.error;
+    }
+  }
+
+  return fallback;
+}
 
 router.get('/snapshot/health', (_req, res) => {
   const config = readSnapshotConfig();
@@ -25,8 +57,8 @@ router.post('/snapshot/proposals/preview', (req, res) => {
       payload,
     });
   } catch (error) {
-    const code = error && typeof error === 'object' && 'code' in error ? error.code : 'SNAPSHOT_PREVIEW_FAILED';
-    const message = error instanceof Error ? error.message : 'Unknown snapshot preview failure';
+    const code = getSnapshotErrorCode(error, 'SNAPSHOT_PREVIEW_FAILED');
+    const message = getSnapshotErrorMessage(error, 'Unknown snapshot preview failure');
     res.status(400).json({ok: false, code, message});
   }
 });
@@ -45,9 +77,24 @@ router.post('/snapshot/proposals/create', async (req, res) => {
       hubUrl: created.hubUrl,
     });
   } catch (error) {
-    const code = error && typeof error === 'object' && 'code' in error ? error.code : 'SNAPSHOT_CREATE_FAILED';
-    const message = error instanceof Error ? error.message : 'Unknown snapshot create failure';
+    const code = getSnapshotErrorCode(error, 'SNAPSHOT_CREATE_FAILED');
+    const message = getSnapshotErrorMessage(error, 'Unknown snapshot create failure');
     const status = code === 'SNAPSHOT_CONFIG_ERROR' || code === 'SNAPSHOT_INVALID_INPUT' ? 400 : 502;
+    res.status(status).json({ok: false, code, message});
+  }
+});
+
+router.get('/snapshot/proposals/:id/status', async (req, res) => {
+  try {
+    const status = await getSnapshotProposalStatus(req.params.id, readSnapshotConfig());
+    res.json({
+      ok: true,
+      status,
+    });
+  } catch (error) {
+    const code = getSnapshotErrorCode(error, 'SNAPSHOT_STATUS_FAILED');
+    const message = getSnapshotErrorMessage(error, 'Unknown snapshot status failure');
+    const status = code === 'SNAPSHOT_INVALID_INPUT' ? 400 : 502;
     res.status(status).json({ok: false, code, message});
   }
 });

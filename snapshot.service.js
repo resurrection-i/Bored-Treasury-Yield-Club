@@ -1,5 +1,6 @@
 import snapshot from '@snapshot-labs/snapshot.js';
 import {Wallet} from '@ethersproject/wallet';
+import { JsonRpcProvider } from 'ethers';
 
 const DEFAULT_CHOICES = ['For', 'Against', 'Abstain'];
 const DEFAULT_APP_NAME = 'lifi-fullstack-b';
@@ -77,6 +78,7 @@ export function readSnapshotConfig() {
     safeAddress: asString(process.env.SAFE_ADDRESS),
     osnapPluginName: asString(process.env.OSNAP_PLUGIN_NAME),
     appName: asString(process.env.SNAPSHOT_APP_NAME) || DEFAULT_APP_NAME,
+    rpcUrl: asString(process.env.RPC_URL) || undefined,
   };
 }
 
@@ -134,6 +136,26 @@ export function buildProposalPayload(rawInput, config = readSnapshotConfig()) {
   };
 }
 
+async function resolveSnapshotValue(payload, config) {
+  if (payload.snapshot !== 'latest') {
+    return payload;
+  }
+
+  if (!config.rpcUrl) {
+    const error = new Error('Missing RPC_URL to resolve latest snapshot block');
+    error.code = 'SNAPSHOT_CONFIG_ERROR';
+    throw error;
+  }
+
+  const provider = new JsonRpcProvider(config.rpcUrl);
+  const latestBlock = await provider.getBlockNumber();
+
+  return {
+    ...payload,
+    snapshot: latestBlock,
+  };
+}
+
 export async function createSnapshotProposal(payload, config = readSnapshotConfig()) {
   if (!config.privateKey) {
     const error = new Error('Missing SNAPSHOT_PRIVATE_KEY');
@@ -143,11 +165,91 @@ export async function createSnapshotProposal(payload, config = readSnapshotConfi
 
   const client = new snapshot.Client712(config.hubUrl || DEFAULT_HUB_URL);
   const wallet = new Wallet(config.privateKey);
+  const normalizedPayload = await resolveSnapshotValue(payload, config);
 
-  const result = await client.proposal(wallet, wallet.address, payload);
+  const result = await client.proposal(wallet, wallet.address, normalizedPayload);
   return {
     result,
     signer: wallet.address,
     hubUrl: config.hubUrl || DEFAULT_HUB_URL,
+    payload: normalizedPayload,
+  };
+}
+
+function resolveGraphqlUrl(hubUrl) {
+  const normalized = (hubUrl || DEFAULT_HUB_URL).replace(/\/$/, '');
+  return `${normalized}/graphql`;
+}
+
+export async function getSnapshotProposalStatus(proposalId, config = readSnapshotConfig()) {
+  const id = asString(proposalId);
+  if (!id) {
+    const error = new Error('Missing proposal id');
+    error.code = 'SNAPSHOT_INVALID_INPUT';
+    throw error;
+  }
+
+  const query = `
+    query ProposalStatus($id: String!) {
+      proposal(id: $id) {
+        id
+        title
+        state
+        choices
+        scores
+        scores_total
+        end
+      }
+      votes(first: 1000, where: { proposal: $id }) {
+        voter
+        choice
+        vp
+        created
+      }
+    }
+  `;
+
+  const response = await fetch(resolveGraphqlUrl(config.hubUrl), {
+    method: 'POST',
+    headers: {
+      accept: 'application/json',
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({
+      query,
+      variables: {id},
+    }),
+  });
+
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok || payload.errors) {
+    const message = payload?.errors?.[0]?.message || `Snapshot status query failed (${response.status})`;
+    const error = new Error(message);
+    error.code = 'SNAPSHOT_STATUS_FAILED';
+    throw error;
+  }
+
+  const proposal = payload?.data?.proposal ?? null;
+  const votes = Array.isArray(payload?.data?.votes) ? payload.data.votes : [];
+  const forVotes = votes.filter((vote) => Number(vote.choice) === 1);
+  const againstVotes = votes.filter((vote) => Number(vote.choice) === 2);
+  const abstainVotes = votes.filter((vote) => Number(vote.choice) === 3);
+
+  return {
+    proposalId: proposal?.id || id,
+    title: proposal?.title || '',
+    state: proposal?.state || 'unknown',
+    choices: Array.isArray(proposal?.choices) ? proposal.choices : [],
+    scores: Array.isArray(proposal?.scores) ? proposal.scores : [],
+    scoresTotal: Number(proposal?.scores_total || 0) || 0,
+    end: Number(proposal?.end || 0) || 0,
+    votes: {
+      total: votes.length,
+      for: forVotes.length,
+      against: againstVotes.length,
+      abstain: abstainVotes.length,
+    },
+    passedByRule: forVotes.length >= 2,
+    rawVotes: votes,
   };
 }

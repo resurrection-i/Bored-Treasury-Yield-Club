@@ -1,7 +1,14 @@
 import {useMutation, useQuery} from '@tanstack/react-query';
 import {getStatusRefetchInterval} from '@/lib/polling/status';
 import {lifiApi} from '@/services/lifi/client';
-import type {ConnectionsQuery, QuoteQuery, RoutesRequest, StatusQuery} from '@/features/lifi/model/types';
+import type {
+  ConnectionsQuery,
+  EarnVaultsQuery,
+  QuoteQuery,
+  RoutesRequest,
+  StatusQuery,
+  TreasuryAutomationProposalRequest,
+} from '@/features/lifi/model/types';
 
 export function useLifiChains() {
   return useQuery({
@@ -37,6 +44,15 @@ export function useLifiConnections(query: ConnectionsQuery, enabled = true) {
   });
 }
 
+export function useEarnVaults(query: EarnVaultsQuery, enabled = true) {
+  return useQuery({
+    queryKey: ['lifi', 'earn-vaults', JSON.stringify(query)],
+    queryFn: () => lifiApi.getEarnVaults(query),
+    enabled: enabled && Boolean(query.chainId),
+    staleTime: 2 * 60_000,
+  });
+}
+
 export function useQuoteMutation() {
   return useMutation({
     mutationFn: (query: QuoteQuery) => lifiApi.getQuote(query),
@@ -55,5 +71,21 @@ export function useLifiStatus(query: StatusQuery, enabled = true) {
     queryFn: () => lifiApi.getStatus(query),
     enabled: enabled && Boolean(query.txHash),
     refetchInterval: ({state}) => getStatusRefetchInterval(state.data?.data.status),
+  });
+}
+
+export function useTreasuryReport(address?: string, enabled = true) {
+  return useQuery({
+    queryKey: ['treasury', 'report', address ?? 'default'],
+    queryFn: () => lifiApi.getTreasuryReport(address),
+    enabled,
+    staleTime: 60_000,
+    refetchInterval: 60_000,
+  });
+}
+
+export function useCreateTreasuryAutomationProposal() {
+  return useMutation({
+    mutationFn: (payload: TreasuryAutomationProposalRequest) => lifiApi.createTreasuryAutomationProposal(payload),
   });
 }

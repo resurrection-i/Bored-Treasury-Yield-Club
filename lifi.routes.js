@@ -3,7 +3,10 @@ import express from 'express';
 const router = express.Router();
 
 const LIFI_BASE_URL = (process.env.LIFI_BASE_URL || 'https://li.quest/v1').replace(/\/$/, '');
+const EARN_BASE_URL = (process.env.EARN_BASE_URL || 'https://earn.li.fi/v1').replace(/\/$/, '');
 const LIFI_TIMEOUT_MS = Number(process.env.LIFI_TIMEOUT_MS || 20_000);
+const LIFI_API_KEY = process.env.LIFI_API_KEY || '';
+const LIFI_INTEGRATOR = process.env.LIFI_INTEGRATOR || process.env.SNAPSHOT_APP_NAME || 'btyc';
 
 function toQueryString(query = {}) {
   const params = new URLSearchParams();
@@ -32,12 +35,16 @@ async function forward({method, path, query, body}) {
   const timer = setTimeout(() => controller.abort(), LIFI_TIMEOUT_MS);
 
   try {
+    const headers = {
+      accept: 'application/json',
+      ...(method === 'POST' ? {'content-type': 'application/json'} : {}),
+      ...(LIFI_API_KEY ? {'x-lifi-api-key': LIFI_API_KEY} : {}),
+      ...(LIFI_INTEGRATOR ? {'x-lifi-integrator': LIFI_INTEGRATOR} : {}),
+    };
+
     const response = await fetch(`${LIFI_BASE_URL}${path}${toQueryString(query)}`, {
       method,
-      headers: {
-        accept: 'application/json',
-        ...(method === 'POST' ? {'content-type': 'application/json'} : {}),
-      },
+      headers,
       body: method === 'POST' ? JSON.stringify(body ?? {}) : undefined,
       signal: controller.signal,
     });
@@ -46,6 +53,40 @@ async function forward({method, path, query, body}) {
     return {ok: response.ok, status: response.status, payload};
   } finally {
     clearTimeout(timer);
+  }
+}
+
+
+async function forwardEarn({path, query}) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), LIFI_TIMEOUT_MS);
+
+  try {
+    const response = await fetch(`${EARN_BASE_URL}${path}${toQueryString(query)}`, {
+      method: 'GET',
+      headers: {
+        accept: 'application/json',
+      },
+      signal: controller.signal,
+    });
+
+    const payload = await response.json().catch(() => ({}));
+    return {ok: response.ok, status: response.status, payload};
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function handleEarnGet(req, res, path) {
+  try {
+    const result = await forwardEarn({
+      path,
+      query: req.query,
+    });
+    res.status(result.status).json(result.payload);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'Unknown LI.FI Earn proxy failure';
+    res.status(502).json({message, code: 'EARN_PROXY_ERROR'});
   }
 }
 
@@ -84,6 +125,7 @@ router.get('/lifi/tools', (req, res) => handleGet(req, res, '/tools'));
 router.get('/lifi/connections', (req, res) => handleGet(req, res, '/connections'));
 router.get('/lifi/quote', (req, res) => handleGet(req, res, '/quote'));
 router.get('/lifi/status', (req, res) => handleGet(req, res, '/status'));
+router.get('/earn/vaults', (req, res) => handleEarnGet(req, res, '/earn/vaults'));
 router.post('/lifi/advanced/routes', (req, res) => handlePost(req, res, '/advanced/routes'));
 
 router.get('/lifi/health', (_req, res) => {
@@ -91,6 +133,9 @@ router.get('/lifi/health', (_req, res) => {
     ok: true,
     baseUrl: LIFI_BASE_URL,
     timeoutMs: LIFI_TIMEOUT_MS,
+    hasApiKey: Boolean(LIFI_API_KEY),
+    integrator: LIFI_INTEGRATOR,
+    earnBaseUrl: EARN_BASE_URL,
   });
 });
 

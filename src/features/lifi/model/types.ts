@@ -131,6 +131,12 @@ export interface RouteStep {
 
 export interface QuoteResponse extends RouteStep {
   includedSteps?: RouteStep[];
+  id?: string;
+  transactionRequest?: {
+    to: string;
+    data: string;
+    value: string;
+  };
 }
 
 export interface RoutesRequest {
@@ -152,6 +158,46 @@ export interface RouteItem {
 
 export interface RoutesResponse {
   routes: RouteItem[];
+}
+
+
+export interface EarnVaultProtocol {
+  name?: string;
+  url?: string;
+}
+
+export interface EarnVaultAnalytics {
+  apy?: {
+    total?: number | null;
+  };
+  tvl?: {
+    usd?: string | number | null;
+  };
+}
+
+export interface EarnVault {
+  address: string;
+  chainId: number;
+  network?: string;
+  slug?: string;
+  name: string;
+  protocol: EarnVaultProtocol;
+  underlyingTokens: Token[];
+  analytics?: EarnVaultAnalytics;
+  tags?: string[];
+  isTransactional?: boolean;
+  isRedeemable?: boolean;
+}
+
+export interface EarnVaultsResponse {
+  data: EarnVault[];
+  total?: number;
+  nextCursor?: string | null;
+}
+
+export interface EarnVaultsQuery {
+  chainId: string | number;
+  limit?: string | number;
 }
 
 export interface StatusQuery {
@@ -183,4 +229,95 @@ export interface StatusResponse {
   fromAddress?: string;
   toAddress?: string;
   lifiExplorerLink?: string;
+}
+
+export interface TreasuryPosition {
+  kind: 'idle' | 'yielding';
+  chainId: number;
+  chainName: string;
+  asset: {
+    address: string;
+    symbol: string;
+    name: string;
+    decimals: number;
+  };
+  amount: number;
+  valueUsd: number;
+  priceUsd?: number;
+  venueLabel: string;
+  protocolName?: string;
+  apy?: number;
+  projectedAnnualYieldUsd?: number;
+}
+
+export interface TreasuryCurrentYieldingPosition {
+  protocolName: string;
+  chainId: number;
+  chainName: string;
+  assetSymbol: string;
+  assetAddress: string;
+  apy: number;
+  valueUsd: number;
+  venueLabel: string;
+}
+
+export interface TreasuryChainDistribution {
+  chainId: number;
+  chainName: string;
+  valueUsd: number;
+  idleValueUsd: number;
+  yieldingValueUsd: number;
+}
+
+export interface TreasuryReport {
+  address: string;
+  updatedAt: string;
+  totalValueUsd: number;
+  idleValueUsd: number;
+  yieldingValueUsd: number;
+  idleShare: number;
+  yieldingShare: number;
+  projectedAnnualYieldUsd: number;
+  currentYieldingPosition: TreasuryCurrentYieldingPosition | null;
+  positions: {
+    idle: TreasuryPosition[];
+    yielding: TreasuryPosition[];
+  };
+  chainDistribution: TreasuryChainDistribution[];
+}
+
+export interface TreasuryReportResponse {
+  ok: boolean;
+  report: TreasuryReport;
+}
+
+export interface SafePayload {
+  to: string;
+  data: string;
+  value: string;
+}
+
+export interface AutomationTrigger {
+  threshold: number;
+  currentApy: number;
+  targetApy: number;
+  spread: number;
+  currentLabel?: string;
+  targetLabel?: string;
+}
+
+export interface TreasuryAutomationProposalRequest {
+  safePayload: SafePayload;
+  trigger: AutomationTrigger;
+}
+
+export interface TreasuryAutomationProposalResponse {
+  ok: boolean;
+  proposal: {
+    safeAddress: string;
+    safeTxHash: string;
+    transactionData: unknown;
+  };
+  trigger: AutomationTrigger | null;
+  createdAt: string;
 }
