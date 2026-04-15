@@ -7,6 +7,12 @@ const EARN_BASE_URL = (process.env.EARN_BASE_URL || 'https://earn.li.fi/v1').rep
 const LIFI_TIMEOUT_MS = Number(process.env.LIFI_TIMEOUT_MS || 20_000);
 const LIFI_API_KEY = process.env.LIFI_API_KEY || '';
 const LIFI_INTEGRATOR = process.env.LIFI_INTEGRATOR || process.env.SNAPSHOT_APP_NAME || 'btyc';
+const UPSTREAM_RETRYABLE_STATUS = new Set([408, 429, 500, 502, 503, 504, 530]);
+const UPSTREAM_MAX_RETRIES = Number(process.env.LIFI_UPSTREAM_RETRIES || 2);
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 function toQueryString(query = {}) {
   const params = new URLSearchParams();
@@ -31,49 +37,83 @@ function toQueryString(query = {}) {
 }
 
 async function forward({method, path, query, body}) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), LIFI_TIMEOUT_MS);
+  let attempt = 0;
 
-  try {
-    const headers = {
-      accept: 'application/json',
-      ...(method === 'POST' ? {'content-type': 'application/json'} : {}),
-      ...(LIFI_API_KEY ? {'x-lifi-api-key': LIFI_API_KEY} : {}),
-      ...(LIFI_INTEGRATOR ? {'x-lifi-integrator': LIFI_INTEGRATOR} : {}),
-    };
+  while (true) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), LIFI_TIMEOUT_MS);
 
-    const response = await fetch(`${LIFI_BASE_URL}${path}${toQueryString(query)}`, {
-      method,
-      headers,
-      body: method === 'POST' ? JSON.stringify(body ?? {}) : undefined,
-      signal: controller.signal,
-    });
+    try {
+      const headers = {
+        accept: 'application/json',
+        ...(method === 'POST' ? {'content-type': 'application/json'} : {}),
+        ...(LIFI_API_KEY ? {'x-lifi-api-key': LIFI_API_KEY} : {}),
+        ...(LIFI_INTEGRATOR ? {'x-lifi-integrator': LIFI_INTEGRATOR} : {}),
+      };
 
-    const payload = await response.json().catch(() => ({}));
-    return {ok: response.ok, status: response.status, payload};
-  } finally {
-    clearTimeout(timer);
+      const response = await fetch(`${LIFI_BASE_URL}${path}${toQueryString(query)}`, {
+        method,
+        headers,
+        body: method === 'POST' ? JSON.stringify(body ?? {}) : undefined,
+        signal: controller.signal,
+      });
+
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok && UPSTREAM_RETRYABLE_STATUS.has(response.status) && attempt < UPSTREAM_MAX_RETRIES) {
+        attempt += 1;
+        await sleep(400 * attempt);
+        continue;
+      }
+
+      return {ok: response.ok, status: response.status, payload};
+    } catch (error) {
+      if (attempt >= UPSTREAM_MAX_RETRIES) {
+        throw error;
+      }
+
+      attempt += 1;
+      await sleep(400 * attempt);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 }
 
 
 async function forwardEarn({path, query}) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), LIFI_TIMEOUT_MS);
+  let attempt = 0;
 
-  try {
-    const response = await fetch(`${EARN_BASE_URL}${path}${toQueryString(query)}`, {
-      method: 'GET',
-      headers: {
-        accept: 'application/json',
-      },
-      signal: controller.signal,
-    });
+  while (true) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), LIFI_TIMEOUT_MS);
 
-    const payload = await response.json().catch(() => ({}));
-    return {ok: response.ok, status: response.status, payload};
-  } finally {
-    clearTimeout(timer);
+    try {
+      const response = await fetch(`${EARN_BASE_URL}${path}${toQueryString(query)}`, {
+        method: 'GET',
+        headers: {
+          accept: 'application/json',
+        },
+        signal: controller.signal,
+      });
+
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok && UPSTREAM_RETRYABLE_STATUS.has(response.status) && attempt < UPSTREAM_MAX_RETRIES) {
+        attempt += 1;
+        await sleep(400 * attempt);
+        continue;
+      }
+
+      return {ok: response.ok, status: response.status, payload};
+    } catch (error) {
+      if (attempt >= UPSTREAM_MAX_RETRIES) {
+        throw error;
+      }
+
+      attempt += 1;
+      await sleep(400 * attempt);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 }
 
@@ -124,6 +164,7 @@ router.get('/lifi/tokens', (req, res) => handleGet(req, res, '/tokens'));
 router.get('/lifi/tools', (req, res) => handleGet(req, res, '/tools'));
 router.get('/lifi/connections', (req, res) => handleGet(req, res, '/connections'));
 router.get('/lifi/quote', (req, res) => handleGet(req, res, '/quote'));
+router.post('/lifi/quote/contractCalls', (req, res) => handlePost(req, res, '/quote/contractCalls'));
 router.get('/lifi/status', (req, res) => handleGet(req, res, '/status'));
 router.get('/earn/vaults', (req, res) => handleEarnGet(req, res, '/earn/vaults'));
 router.post('/lifi/advanced/routes', (req, res) => handlePost(req, res, '/advanced/routes'));

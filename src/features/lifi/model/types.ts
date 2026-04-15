@@ -88,6 +88,23 @@ export interface QuoteQuery {
   slippage?: number;
 }
 
+export interface ContractCallInstruction {
+  fromAmount: string;
+  fromTokenAddress: string;
+  toContractAddress: string;
+  toContractCallData: string;
+  toContractGasLimit: string;
+  toApprovalAddress?: string;
+  contractOutputsToken?: string;
+}
+
+export interface ContractCallsQuoteRequest extends QuoteQuery {
+  toAmount: string;
+  contractCalls: ContractCallInstruction[];
+  toFallbackAddress?: string;
+  allowDestinationCall?: boolean;
+}
+
 export interface FeeCost {
   name?: string;
   description?: string;
@@ -320,4 +337,21 @@ export interface TreasuryAutomationProposalResponse {
   };
   trigger: AutomationTrigger | null;
   createdAt: string;
+}
+
+export interface SafeMultisigProposalStatus {
+  safeTxHash: string;
+  safeAddress: string;
+  nonce?: number;
+  confirmationsSubmitted?: number;
+  confirmationsRequired?: number;
+  executed?: boolean;
+  trusted?: boolean;
+  proposer?: string;
+  submissionDate?: string;
+}
+
+export interface SafeMultisigProposalStatusResponse {
+  ok: boolean;
+  proposal: SafeMultisigProposalStatus;
 }

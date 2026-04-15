@@ -3,6 +3,7 @@ import {getStatusRefetchInterval} from '@/lib/polling/status';
 import {lifiApi} from '@/services/lifi/client';
 import type {
   ConnectionsQuery,
+  ContractCallsQuoteRequest,
   EarnVaultsQuery,
   QuoteQuery,
   RoutesRequest,
@@ -56,12 +57,24 @@ export function useEarnVaults(query: EarnVaultsQuery, enabled = true) {
 export function useQuoteMutation() {
   return useMutation({
     mutationFn: (query: QuoteQuery) => lifiApi.getQuote(query),
+    retry: 2,
+    retryDelay: (attempt) => Math.min(500 * 2 ** attempt, 2_000),
+  });
+}
+
+export function useContractCallsQuoteMutation() {
+  return useMutation({
+    mutationFn: (payload: ContractCallsQuoteRequest) => lifiApi.getContractCallsQuote(payload),
+    retry: 2,
+    retryDelay: (attempt) => Math.min(500 * 2 ** attempt, 2_000),
   });
 }
 
 export function useRoutesMutation() {
   return useMutation({
     mutationFn: (payload: RoutesRequest) => lifiApi.getRoutes(payload),
+    retry: 2,
+    retryDelay: (attempt) => Math.min(500 * 2 ** attempt, 2_000),
   });
 }
 
@@ -87,5 +100,15 @@ export function useTreasuryReport(address?: string, enabled = true) {
 export function useCreateTreasuryAutomationProposal() {
   return useMutation({
     mutationFn: (payload: TreasuryAutomationProposalRequest) => lifiApi.createTreasuryAutomationProposal(payload),
+  });
+}
+
+export function useSafeProposalStatus(safeTxHash?: string, enabled = true) {
+  return useQuery({
+    queryKey: ['treasury', 'safe-proposal', safeTxHash ?? 'none'],
+    queryFn: () => lifiApi.getSafeProposalStatus(String(safeTxHash)),
+    enabled: enabled && Boolean(safeTxHash),
+    staleTime: 10_000,
+    refetchInterval: 15_000,
   });
 }

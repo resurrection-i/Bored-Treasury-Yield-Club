@@ -21,6 +21,7 @@ export interface GovernanceBridgeRecord {
 
 export interface StoredAutomationResult {
   address?: string;
+  snapshotProposalId?: string;
   proposal?: {
     safeAddress?: string;
     safeTxHash?: string;
@@ -77,4 +78,8 @@ export function readLastAutomationResult() {
 
 export function writeLastAutomationResult(record: StoredAutomationResult) {
   window.localStorage.setItem(LAST_AUTOMATION_STORAGE_KEY, JSON.stringify(record));
+}
+
+export function clearLastAutomationResult() {
+  window.localStorage.removeItem(LAST_AUTOMATION_STORAGE_KEY);
 }

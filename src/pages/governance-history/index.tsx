@@ -6,7 +6,7 @@ import {PageHeader} from '@/components/aurora/PageHeader';
 import {EmptyState} from '@/components/feedback/EmptyState';
 import {ErrorState} from '@/components/feedback/ErrorState';
 import {LoadingState} from '@/components/feedback/LoadingState';
-import {useCreateTreasuryAutomationProposal, useLifiStatus} from '@/features/lifi/api/hooks';
+import {useCreateTreasuryAutomationProposal, useLifiStatus, useSafeProposalStatus} from '@/features/lifi/api/hooks';
 import {markGovernanceBridgePassed, readGovernanceBridgeRecord, readLastAutomationResult, writeLastAutomationResult, type GovernanceBridgeRecord, type StoredAutomationResult} from '@/lib/governance/bridge';
 import {getSnapshotProposalStatus, type SnapshotProposalStatusResponse} from '@/lib/snapshot/client';
 import type {StatusQuery} from '@/features/lifi/model/types';
@@ -98,8 +98,18 @@ export function GovernanceHistoryPage() {
     setLastAutomation(readLastAutomationResult());
   }, []);
 
-  const safeProposal = automationMutation.data?.data.proposal ?? lastAutomation?.proposal;
+  const scopedLastAutomation = useMemo(() => {
+    if (!lastAutomation || !governanceRecord?.proposalId) {
+      return null;
+    }
+
+    return lastAutomation.snapshotProposalId === governanceRecord.proposalId ? lastAutomation : null;
+  }, [governanceRecord?.proposalId, lastAutomation]);
+
+  const safeProposal = automationMutation.data?.data.proposal ?? scopedLastAutomation?.proposal;
   const hasSafeProposal = Boolean(safeProposal?.safeTxHash);
+  const safeProposalStatusQuery = useSafeProposalStatus(safeProposal?.safeTxHash, hasSafeProposal);
+  const liveSafeProposal = safeProposalStatusQuery.data?.data.proposal;
   const snapshotProposalUrl = useMemo(() => {
     if (!governanceRecord?.proposalId || !governanceRecord.proposalSpace) {
       return null;
@@ -108,11 +118,12 @@ export function GovernanceHistoryPage() {
     return `https://testnet.snapshot.org/#/${governanceRecord.proposalSpace}/proposal/${governanceRecord.proposalId}`;
   }, [governanceRecord?.proposalId, governanceRecord?.proposalSpace]);
   const safeAppUrl = useMemo(() => {
-    if (!safeProposal?.safeAddress) {
+    const safeAddress = liveSafeProposal?.safeAddress || safeProposal?.safeAddress;
+    if (!safeAddress) {
       return null;
     }
-    return `https://app.safe.global/home?safe=base:${safeProposal.safeAddress}`;
-  }, [safeProposal?.safeAddress]);
+    return `https://app.safe.global/transactions/queue?safe=base:${safeAddress}`;
+  }, [liveSafeProposal?.safeAddress, safeProposal?.safeAddress]);
 
   const statusQueryInput = useMemo<StatusQuery>(
     () => ({
@@ -130,8 +141,13 @@ export function GovernanceHistoryPage() {
       trigger: record.trigger,
     });
 
-    writeLastAutomationResult(result.data);
-    setLastAutomation(result.data);
+    const scopedResult = {
+      ...result.data,
+      snapshotProposalId: record.proposalId,
+    };
+
+    writeLastAutomationResult(scopedResult);
+    setLastAutomation(scopedResult);
     return result;
   };
 
@@ -269,6 +285,40 @@ export function GovernanceHistoryPage() {
             </div>
           ) : null}
 
+          {hasSafeProposal ? (
+            safeProposalStatusQuery.isPending ? (
+              <LoadingState title="Syncing live Safe queue status" lines={2} />
+            ) : safeProposalStatusQuery.error ? (
+              <ErrorState
+                title="Live Safe sync failed"
+                message={safeProposalStatusQuery.error instanceof Error ? safeProposalStatusQuery.error.message : 'Failed to read Safe queue status'}
+              />
+            ) : liveSafeProposal ? (
+              <div className="grid gap-3 md:grid-cols-4">
+                <div className="rounded-2xl bg-white/45 p-4">
+                  <p className="text-[11px] font-black uppercase tracking-[0.16em] text-slate-500">Safe Queue</p>
+                  <p className="mt-2 text-sm font-bold text-slate-900">{liveSafeProposal.executed ? 'Executed' : 'Queued'}</p>
+                </div>
+                <div className="rounded-2xl bg-white/45 p-4">
+                  <p className="text-[11px] font-black uppercase tracking-[0.16em] text-slate-500">Nonce</p>
+                  <p className="mt-2 text-sm font-bold text-slate-900">{liveSafeProposal.nonce ?? '--'}</p>
+                </div>
+                <div className="rounded-2xl bg-white/45 p-4">
+                  <p className="text-[11px] font-black uppercase tracking-[0.16em] text-slate-500">Confirmations</p>
+                  <p className="mt-2 text-sm font-bold text-slate-900">
+                    {liveSafeProposal.confirmationsSubmitted ?? 0} / {liveSafeProposal.confirmationsRequired ?? '--'}
+                  </p>
+                </div>
+                <div className="rounded-2xl bg-white/45 p-4">
+                  <p className="text-[11px] font-black uppercase tracking-[0.16em] text-slate-500">Submitted</p>
+                  <p className="mt-2 text-sm font-bold text-slate-900">
+                    {liveSafeProposal.submissionDate ? new Date(liveSafeProposal.submissionDate).toLocaleString() : '--'}
+                  </p>
+                </div>
+              </div>
+            ) : null
+          ) : null}
+
           <div className="flex flex-wrap gap-3">
             {snapshotProposalUrl ? (
               <a
@@ -287,7 +337,7 @@ export function GovernanceHistoryPage() {
                 rel="noreferrer"
                 className="aurora-button-secondary px-4 py-2 text-sm"
               >
-                Open Safe
+                Open Safe Queue
               </a>
             ) : null}
             <button
@@ -313,15 +363,17 @@ export function GovernanceHistoryPage() {
 
           {safeProposal?.safeTxHash ? (
             <div className="rounded-2xl border border-emerald-200/70 bg-emerald-50/90 p-4">
-              <p className="text-xs font-black uppercase tracking-[0.16em] text-emerald-700">Pending Safe Proposal Created</p>
+              <p className="text-xs font-black uppercase tracking-[0.16em] text-emerald-700">Pending Safe Proposal Synced</p>
               <p className="mt-2 text-sm font-bold text-slate-900">{safeProposal.safeTxHash}</p>
               <p className="mt-2 text-xs font-medium text-slate-600">
-                Step 3 complete: governance approved and Safe is now collecting signer confirmations.
+                {liveSafeProposal
+                  ? `Safe queue shows nonce ${liveSafeProposal.nonce ?? '--'} with ${liveSafeProposal.confirmationsSubmitted ?? 0} confirmation(s).`
+                  : 'A Safe proposal record exists locally. Live queue sync is still loading.'}
               </p>
               <div className="mt-3 flex flex-wrap gap-3">
                 {safeAppUrl ? (
                   <a href={safeAppUrl} target="_blank" rel="noreferrer" className="aurora-button-primary px-4 py-2 text-sm">
-                    Open Safe Proposal
+                    Open Safe Queue
                   </a>
                 ) : null}
                 <Link to="/history" className="aurora-button-secondary px-4 py-2 text-sm">

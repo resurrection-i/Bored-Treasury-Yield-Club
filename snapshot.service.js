@@ -249,7 +249,7 @@ export async function getSnapshotProposalStatus(proposalId, config = readSnapsho
       against: againstVotes.length,
       abstain: abstainVotes.length,
     },
-    passedByRule: forVotes.length >= 2,
+    passedByRule: forVotes.length >= 1,
     rawVotes: votes,
   };
 }

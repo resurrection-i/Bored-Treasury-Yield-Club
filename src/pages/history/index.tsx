@@ -52,6 +52,44 @@ function toneClass(tone: TimelineItem['tone']) {
   return 'bg-primary';
 }
 
+function formatScanNumber(value?: number) {
+  if (value === undefined || Number.isNaN(value)) {
+    return '--';
+  }
+
+  if (value === 0) {
+    return '0.0000';
+  }
+
+  if (value >= 100) {
+    return value.toFixed(2);
+  }
+
+  if (value >= 1) {
+    return value.toFixed(4);
+  }
+
+  return value.toFixed(4);
+}
+
+function formatScanCurrency(value?: number) {
+  if (value === undefined || Number.isNaN(value)) {
+    return '--';
+  }
+
+  return `$${formatScanNumber(value)}`;
+}
+
+function formatAssetSummary(amount?: string, symbol?: string) {
+  const numericAmount = parseNumeric(amount);
+  if (!numericAmount && !symbol) {
+    return '--';
+  }
+
+  const renderedAmount = numericAmount !== undefined ? formatScanNumber(numericAmount) : '--';
+  return symbol ? `${renderedAmount} ${symbol}` : renderedAmount;
+}
+
 export function HistoryPage() {
   const [txHash, setTxHash] = useState('');
   const [fromChain, setFromChain] = useState('');
@@ -76,10 +114,15 @@ export function HistoryPage() {
   const statusQuery = useLifiStatus(query, Boolean(query.txHash));
   const status = statusQuery.data?.data;
   const safeAppUrl = lastAutomation?.proposal?.safeAddress
-    ? `https://app.safe.global/home?safe=base:${lastAutomation.proposal.safeAddress}`
+    ? `https://app.safe.global/transactions/queue?safe=base:${lastAutomation.proposal.safeAddress}`
     : null;
   const txExplorerUrl = status?.sending?.txLink || (query.txHash ? `https://basescan.org/tx/${query.txHash}` : null);
   const lifiExplorerUrl = status?.lifiExplorerLink || null;
+  const finalAssetLabel = status?.receiving?.token?.symbol || status?.sending?.token?.symbol || status?.tool || '--';
+  const destinationAddress = status?.toAddress || status?.receiving?.txLink || '--';
+  const fundsDestination = status?.receiving?.amountUSD
+    ? formatScanCurrency(parseNumeric(status.receiving.amountUSD))
+    : formatAssetSummary(status?.receiving?.amount, status?.receiving?.token?.symbol);
 
   const timeline: TimelineItem[] = status
     ? [
@@ -107,9 +150,9 @@ export function HistoryPage() {
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div>
               <p className="aurora-kicker">Latest Automation Outcome</p>
-              <h2 className="mt-2 text-xl font-extrabold text-slate-900">Pending Safe proposal created</h2>
+              <h2 className="mt-2 text-xl font-extrabold text-slate-900">Safe Proposal Status</h2>
               <p className="mt-2 text-sm font-medium text-on-surface-variant">
-                Safe {shortenAddress(lastAutomation.proposal.safeAddress)} is now collecting signatures for the next treasury move.
+                Safe {shortenAddress(lastAutomation.proposal.safeAddress)} is tracking the treasury action before on-chain execution.
               </p>
             </div>
             <span className="rounded-full bg-emerald-600 px-3 py-1 text-xs font-bold uppercase tracking-[0.16em] text-white">
@@ -138,7 +181,7 @@ export function HistoryPage() {
           <div className="flex flex-wrap gap-3">
             {safeAppUrl ? (
               <a href={safeAppUrl} target="_blank" rel="noreferrer" className="aurora-button-primary px-4 py-2 text-sm">
-                Open Safe
+                Open Safe Queue
               </a>
             ) : null}
             <Link to="/governance-history" className="aurora-button-secondary px-4 py-2 text-sm">
@@ -200,23 +243,61 @@ export function HistoryPage() {
         ) : null}
 
         {status ? (
-          <div className="rounded-2xl bg-white/45 p-4 text-sm font-medium text-on-surface-variant">
-            <p>
-              From: <span className="font-bold text-slate-900">{shortenAddress(status.fromAddress)}</span> | To:{' '}
-              <span className="font-bold text-slate-900">{shortenAddress(status.toAddress)}</span>
-            </p>
-            <div className="mt-3 flex flex-wrap gap-3">
+          <div className="rounded-3xl border border-emerald-200/70 bg-gradient-to-br from-white/80 via-emerald-50/80 to-cyan-50/70 p-5 shadow-[0_24px_60px_-42px_rgba(15,118,110,0.55)]">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <p className="text-xs font-black uppercase tracking-[0.18em] text-emerald-700">LI.FI Scan Summary</p>
+                <h2 className="mt-2 text-xl font-extrabold text-slate-900">Execution destination is now traceable</h2>
+                <p className="mt-2 text-sm font-medium text-slate-600">
+                  Use this section to explain where treasury funds landed after the Safe execution reached LI.FI indexed flow.
+                </p>
+              </div>
+              <span className="rounded-full bg-white/80 px-3 py-1 text-xs font-bold uppercase tracking-[0.16em] text-emerald-700">
+                {status.status}
+              </span>
+            </div>
+
+            <div className="mt-5 grid gap-3 md:grid-cols-3">
+              <div className="rounded-2xl bg-white/80 p-4">
+                <p className="text-[11px] font-black uppercase tracking-[0.16em] text-slate-500">Funds Destination</p>
+                <p className="mt-2 text-sm font-bold text-slate-900">{fundsDestination}</p>
+                <p className="mt-1 text-xs font-medium text-slate-500">{status.substatus ?? 'Live transfer status'}</p>
+              </div>
+              <div className="rounded-2xl bg-white/80 p-4">
+                <p className="text-[11px] font-black uppercase tracking-[0.16em] text-slate-500">Final Asset</p>
+                <p className="mt-2 text-sm font-bold text-slate-900">{finalAssetLabel}</p>
+                <p className="mt-1 text-xs font-medium text-slate-500">Detected from LI.FI receiving leg</p>
+              </div>
+              <div className="rounded-2xl bg-white/80 p-4">
+                <p className="text-[11px] font-black uppercase tracking-[0.16em] text-slate-500">Destination Address</p>
+                <p className="mt-2 break-all text-sm font-bold text-slate-900">{status.toAddress ?? '--'}</p>
+                <p className="mt-1 text-xs font-medium text-slate-500">
+                  From {shortenAddress(status.fromAddress)}
+                </p>
+              </div>
+            </div>
+
+            <div className="mt-4 flex flex-wrap gap-3 text-sm font-medium text-on-surface-variant">
+              <p>
+                Tool: <span className="font-bold text-slate-900">{status.tool ?? 'N/A'}</span>
+              </p>
+              <p>
+                Sending tx: <span className="font-bold text-slate-900">{shortenAddress(query.txHash)}</span>
+              </p>
+            </div>
+
+            <div className="mt-4 flex flex-wrap gap-3">
               <Link to={`/history/execution/${encodeURIComponent(query.txHash)}`} className="inline-flex items-center gap-1 font-bold text-primary">
                 View execution detail <ArrowRight size={14} />
               </Link>
-              {txExplorerUrl ? (
-                <a href={txExplorerUrl} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 font-bold text-primary">
-                  Open on BaseScan <ExternalLink size={14} />
-                </a>
-              ) : null}
               {lifiExplorerUrl ? (
                 <a href={lifiExplorerUrl} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 font-bold text-primary">
                   Open on LI.FI Scan <ExternalLink size={14} />
+                </a>
+              ) : null}
+              {txExplorerUrl ? (
+                <a href={txExplorerUrl} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 font-bold text-primary">
+                  Open on BaseScan <ExternalLink size={14} />
                 </a>
               ) : null}
             </div>
@@ -253,7 +334,7 @@ export function HistoryPage() {
               rel="noreferrer"
               className="inline-flex items-center gap-2 rounded-2xl bg-white/50 px-4 py-3 text-sm font-bold text-primary"
             >
-              Open Safe <ExternalLink size={14} />
+              Open Safe Queue <ExternalLink size={14} />
             </a>
           ) : null}
           {txExplorerUrl ? (

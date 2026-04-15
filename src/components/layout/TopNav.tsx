@@ -109,7 +109,7 @@ export function TopNav() {
             <div className="flex h-10 w-10 items-center justify-center rounded-2xl bg-primary text-on-primary shadow-sm">
               <Cloud size={20} fill="currentColor" />
             </div>
-            <p className="text-base font-extrabold tracking-tight text-slate-900 md:text-lg">Aurora Treasury</p>
+            <p className="text-base font-extrabold tracking-tight text-slate-900 md:text-lg">BTYC</p>
           </Link>
           <div className="hidden min-w-0 flex-1 items-center justify-center gap-1 overflow-hidden xl:flex">
             {primaryNavItems.map(({label, to}) => (

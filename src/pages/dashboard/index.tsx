@@ -7,6 +7,22 @@ import {useTreasuryReport} from '@/features/lifi/api/hooks';
 import {TREASURY_SAFE_ADDRESS} from '@/features/lifi/model/constants';
 import {formatCompactNumber, formatCurrency, formatPercent, shortenAddress} from '@/lib/utils';
 
+function formatTokenAmount(amount: number) {
+  if (amount >= 1000) {
+    return formatCompactNumber(amount);
+  }
+
+  if (amount >= 1) {
+    return amount.toFixed(2);
+  }
+
+  if (amount === 0) {
+    return '0.00';
+  }
+
+  return amount.toFixed(4);
+}
+
 export function DashboardPage() {
   const treasuryQuery = useTreasuryReport(TREASURY_SAFE_ADDRESS);
 
@@ -200,7 +216,10 @@ export function DashboardPage() {
                   {position.kind}
                 </span>
               </div>
-              <p className="mt-4 text-lg font-extrabold text-slate-900">{formatCurrency(position.valueUsd)}</p>
+              <p className="mt-4 text-lg font-extrabold text-slate-900">
+                {formatTokenAmount(position.amount)} {position.asset.symbol}
+              </p>
+              <p className="mt-1 text-sm font-semibold text-slate-700">{formatCurrency(position.valueUsd)}</p>
               <p className="mt-1 text-xs font-semibold text-on-surface-variant">{position.venueLabel}</p>
             </div>
           ))}

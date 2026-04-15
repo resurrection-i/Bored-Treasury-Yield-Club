@@ -1,7 +1,25 @@
 const envBaseUrl = (import.meta.env.VITE_LIFI_BASE_URL as string | undefined)?.replace(/\/$/, '');
+const envEarnBaseUrl = (import.meta.env.VITE_EARN_BASE_URL as string | undefined)?.replace(/\/$/, '');
 const envApiBaseUrl = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.replace(/\/$/, '');
 
-export const LIFI_BASE_URL = envBaseUrl || (import.meta.env.DEV ? '/api/lifi' : 'https://li.quest/v1');
+function resolveLifiBaseUrl() {
+  if (envBaseUrl) {
+    return envBaseUrl;
+  }
+
+  return '/api/lifi';
+}
+
+function resolveEarnBaseUrl() {
+  if (envEarnBaseUrl) {
+    return envEarnBaseUrl;
+  }
+
+  return '/api/earn';
+}
+
+export const LIFI_BASE_URL = resolveLifiBaseUrl();
+export const EARN_BASE_URL = resolveEarnBaseUrl();
 
 function resolveApiBaseUrl() {
   if (typeof window !== 'undefined') {

@@ -1,4 +1,5 @@
-﻿import {useEffect, useMemo, useState} from 'react';
+﻿import {RefreshCw} from 'lucide-react';
+import {useEffect, useMemo, useState} from 'react';
 import {Link} from 'react-router-dom';
 import {GlassPanel} from '@/components/aurora/GlassPanel';
 import {PageHeader} from '@/components/aurora/PageHeader';
@@ -7,23 +8,23 @@ import {ErrorState} from '@/components/feedback/ErrorState';
 import {LoadingState} from '@/components/feedback/LoadingState';
 import {DEFAULT_DEMO_ADDRESS, TREASURY_SAFE_ADDRESS} from '@/features/lifi/model/constants';
 import {
-  useCreateTreasuryAutomationProposal,
   useEarnVaults,
   useLifiChains,
   useLifiConnections,
   useLifiTokens,
   useQuoteMutation,
-  useRoutesMutation,
   useTreasuryReport,
 } from '@/features/lifi/api/hooks';
-import type {ConnectionsQuery, EarnVault, QuoteQuery, QuoteResponse, RouteItem, RoutesRequest, Token} from '@/features/lifi/model/types';
-import {writeGovernanceBridgeRecord, writeLastAutomationResult} from '@/lib/governance/bridge';
+import type {ConnectionsQuery, EarnVault, QuoteQuery, QuoteResponse, Token} from '@/features/lifi/model/types';
+import {clearLastAutomationResult, writeGovernanceBridgeRecord} from '@/lib/governance/bridge';
 import {createSnapshotProposal, previewSnapshotProposal, type SnapshotProposalPayload} from '@/lib/snapshot/client';
 import {formatCurrency, formatPercent, parseNumeric, shortenAddress} from '@/lib/utils';
 import {useWallet} from '@/lib/wallet/useWallet';
 
 const STABLECOIN_SYMBOLS = new Set(['USDC', 'USDT', 'USDS', 'DAI', 'USDE', 'FDUSD']);
 const BLUE_CHIP_PROTOCOLS = new Set(['morpho-v1', 'aave-v3', 'pendle', 'euler-v2']);
+const DEMO_SNAPSHOT_START_DELAY_SEC = 0;
+const DEMO_SNAPSHOT_VOTING_WINDOW_SEC = 120;
 
 interface StrategyFormState {
   fromChainId: string;
@@ -36,10 +37,10 @@ interface StrategyFormState {
 interface ProposalBuildArgs {
   form: StrategyFormState;
   policy: PolicyState;
-  routes: RouteItem[];
   walletAddress: string;
   eligibleVaults: VaultEvaluation[];
   rejectedVaults: VaultEvaluation[];
+  selectedVaultEvaluation?: VaultEvaluation;
   quoteData?: QuoteResponse;
   selectedFromToken?: Token;
   selectedToToken?: Token;
@@ -56,9 +57,8 @@ interface SnapshotCreateResult {
 }
 
 interface PolicyState {
-  stablecoinOnly: boolean;
-  blueChipOnly: boolean;
-  auditedOnly: boolean;
+  morphoOnly: boolean;
+  redeemableOnly: boolean;
   minApy: string;
   minTvlUsd: string;
   minOutputUsd: string;
@@ -76,8 +76,6 @@ interface ExecutionTimelineItem {
   label: string;
   title: string;
   details: string;
-  done: boolean;
-  href?: string;
 }
 
 const INITIAL_FORM: StrategyFormState = {
@@ -85,17 +83,16 @@ const INITIAL_FORM: StrategyFormState = {
   toChainId: '42161',
   fromTokenAddress: '',
   toTokenAddress: '',
-  fromAmount: '20000',
+  fromAmount: '2000',
 };
 
 const INITIAL_POLICY: PolicyState = {
-  stablecoinOnly: true,
-  blueChipOnly: true,
-  auditedOnly: true,
-  minApy: '3',
-  minTvlUsd: '1000000',
+  morphoOnly: true,
+  redeemableOnly: true,
+  minApy: '2',
+  minTvlUsd: '10000',
   minOutputUsd: '0.01',
-  minApySpread: '2',
+  minApySpread: '0.1',
 };
 
 function findPreferredToken(tokens: Token[]) {
@@ -113,24 +110,21 @@ function findPreferredToken(tokens: Token[]) {
 function buildStrategyProposalInput({
   form,
   policy,
-  routes,
   walletAddress,
   eligibleVaults,
   rejectedVaults,
+  selectedVaultEvaluation,
   quoteData,
   selectedFromToken,
   selectedToToken,
 }: ProposalBuildArgs): Record<string, unknown> {
-  const primaryRoute = routes[0];
-  if (!primaryRoute) {
-    throw new Error('Please generate routes first (Optimize All Assets).');
-  }
-
-  const selectedVault = eligibleVaults[0]?.vault;
+  const selectedVault = selectedVaultEvaluation?.vault;
   const now = Math.floor(Date.now() / 1000);
-  const routeSteps = primaryRoute.steps?.length ?? 0;
+  const start = now + DEMO_SNAPSHOT_START_DELAY_SEC;
+  const routeSteps = 0;
   const fromSymbol = selectedFromToken?.symbol ?? 'FROM_TOKEN';
   const toSymbol = selectedToToken?.symbol ?? 'TO_TOKEN';
+  const selectedVaultReceiver = walletAddress;
 
   return {
     title: `Treasury Yield Policy: ${fromSymbol} deployment to approved vaults`,
@@ -146,23 +140,26 @@ function buildStrategyProposalInput({
       selectedVault
         ? `Primary eligible vault: ${selectedVault.name} (${selectedVault.protocol?.name || 'unknown'}) on ${selectedVault.network || 'target chain'} · APY ${getVaultApy(selectedVault).toFixed(2)}% · TVL ${formatCurrency(getVaultTvl(selectedVault))}`
         : 'Primary eligible vault: no vault matched the current treasury policy.',
-      `Route steps: ${routeSteps}`,
-      `Estimated toAmountUSD: ${primaryRoute.toAmountUSD ?? quoteData?.estimate?.toAmountUSD ?? 'N/A'}`,
+      selectedVault
+        ? `Execution path: bridge into ${selectedVault.name} via LI.FI Composer and deposit shares to ${selectedVaultReceiver}`
+        : 'Execution path: direct single-asset deployment flow',
+      `Estimated toAmountUSD: ${quoteData?.estimate?.toAmountUSD ?? 'N/A'}`,
       '',
       'If approved, this policy package can be forwarded to treasury execution through Safe + LI.FI.',
     ].join('\n'),
     discussion: '',
     choices: ['For', 'Against', 'Abstain'],
-    start: now + 120,
-    end: now + 3 * 24 * 60 * 60,
+    start,
+    end: start + DEMO_SNAPSHOT_VOTING_WINDOW_SEC,
     snapshot: 'latest',
     metadata: {
       safeAddress: TREASURY_SAFE_ADDRESS,
       targetChainId: form.toChainId,
       policy: {
-        stablecoinOnly: policy.stablecoinOnly,
-        blueChipOnly: policy.blueChipOnly,
-        auditedOnly: policy.auditedOnly,
+        asset: selectedToToken?.symbol || 'USDC',
+        destinationChainId: form.toChainId,
+        protocol: policy.morphoOnly ? 'morpho-v1' : 'open',
+        redeemableOnly: policy.redeemableOnly,
         minApy: policy.minApy,
         minTvlUsd: policy.minTvlUsd,
         minOutputUsd: policy.minOutputUsd,
@@ -180,7 +177,7 @@ function buildStrategyProposalInput({
             tvlUsd: getVaultTvl(selectedVault),
             redeemable: Boolean(selectedVault.isRedeemable),
             transactional: Boolean(selectedVault.isTransactional),
-            whyMatched: eligibleVaults[0].reasons,
+            whyMatched: selectedVaultEvaluation?.reasons ?? [],
           }
         : null,
       eligibleVaults: eligibleVaults.slice(0, 3).map(({vault, reasons}) => ({
@@ -202,22 +199,22 @@ function buildStrategyProposalInput({
         reasons,
       })),
       routeSummary: {
-        routeId: primaryRoute.id ?? null,
+        routeId: null,
         routeSteps,
       },
       routeRequest: {
         fromChainId: form.fromChainId,
         toChainId: form.toChainId,
         fromTokenAddress: form.fromTokenAddress,
-        toTokenAddress: form.toTokenAddress,
+        toTokenAddress: selectedVault?.address ?? form.toTokenAddress,
         fromAmount: form.fromAmount,
-        fromAddress: walletAddress,
+        fromAddress: TREASURY_SAFE_ADDRESS,
         toAddress: walletAddress,
       },
       routeResponseSummary: {
-        routeId: primaryRoute.id ?? null,
-        fromAmountUSD: primaryRoute.fromAmountUSD ?? quoteData?.estimate?.fromAmountUSD ?? null,
-        toAmountUSD: primaryRoute.toAmountUSD ?? quoteData?.estimate?.toAmountUSD ?? null,
+        routeId: null,
+        fromAmountUSD: quoteData?.estimate?.fromAmountUSD ?? null,
+        toAmountUSD: quoteData?.estimate?.toAmountUSD ?? null,
       },
     },
   };
@@ -255,6 +252,22 @@ function getVaultTvl(vault: EarnVault) {
   return parseNumeric(vault.analytics?.tvl?.usd) ?? 0;
 }
 
+function formatProposalUsd(value?: number) {
+  if (value === undefined || Number.isNaN(value)) {
+    return '--';
+  }
+
+  if (value === 0) {
+    return '$0.0000';
+  }
+
+  if (value >= 100) {
+    return formatCurrency(value);
+  }
+
+  return `$${value.toFixed(4)}`;
+}
+
 function normalizeSafeValue(value?: string | number | bigint | null) {
   if (typeof value === 'bigint') {
     return value.toString();
@@ -272,6 +285,10 @@ function normalizeSafeValue(value?: string | number | bigint | null) {
   return text;
 }
 
+function isUsdcToken(token?: Token) {
+  return token?.symbol?.toUpperCase() === 'USDC';
+}
+
 function getUnderlyingSymbols(vault: EarnVault) {
   return (vault.underlyingTokens || []).map((token) => token.symbol?.toUpperCase()).filter(Boolean) as string[];
 }
@@ -284,17 +301,13 @@ function evaluateVault(vault: EarnVault, policy: PolicyState, selectedToToken?: 
   const apy = getVaultApy(vault);
   const tvl = getVaultTvl(vault);
 
-  if (policy.stablecoinOnly) {
-    const stable = underlyingSymbols.length > 0 && underlyingSymbols.every((symbol) => STABLECOIN_SYMBOLS.has(symbol));
-    reasons.push(stable ? `Stablecoin policy matched (${underlyingSymbols.join(', ')})` : `Rejected: non-stablecoin underlying (${underlyingSymbols.join(', ') || 'unknown'})`);
-  }
+  const stable = underlyingSymbols.length > 0 && underlyingSymbols.every((symbol) => STABLECOIN_SYMBOLS.has(symbol));
+  reasons.push(stable ? `USDC-compatible underlying matched (${underlyingSymbols.join(', ')})` : `Rejected: non-stablecoin underlying (${underlyingSymbols.join(', ') || 'unknown'})`);
 
-  if (policy.blueChipOnly) {
+  if (policy.morphoOnly) {
+    reasons.push(protocolName === 'morpho-v1' ? 'Morpho allowlist matched (morpho-v1)' : `Rejected: protocol ${vault.protocol?.name || 'unknown'} is outside the Morpho execution scope`);
+  } else {
     reasons.push(BLUE_CHIP_PROTOCOLS.has(protocolName) ? `Blue-chip protocol matched (${vault.protocol?.name || 'unknown'})` : `Rejected: protocol ${vault.protocol?.name || 'unknown'} not in treasury allowlist`);
-  }
-
-  if (policy.auditedOnly) {
-    reasons.push(BLUE_CHIP_PROTOCOLS.has(protocolName) ? 'Audited policy proxy matched via curated protocol allowlist' : 'Rejected: no audited-policy proxy match');
   }
 
   const minApy = parseNumeric(policy.minApy) ?? 0;
@@ -307,6 +320,10 @@ function evaluateVault(vault: EarnVault, policy: PolicyState, selectedToToken?: 
     reasons.push(underlyingSymbols.includes(selectedSymbol) ? `Underlying matches target asset (${selectedSymbol})` : `Rejected: underlying does not match target asset (${selectedSymbol})`);
   }
 
+  if (policy.redeemableOnly) {
+    reasons.push(vault.isRedeemable ? 'Redeemable vault matched' : 'Rejected: vault is not redeemable');
+  }
+
   reasons.push(vault.isTransactional ? 'Composer-ready transactional vault' : 'Rejected: not transactional');
 
   return {vault, matched: !reasons.some((reason) => reason.startsWith('Rejected:')), reasons};
@@ -314,12 +331,12 @@ function evaluateVault(vault: EarnVault, policy: PolicyState, selectedToToken?: 
 
 function buildPolicyBadges(policy: PolicyState) {
   const badges: string[] = [];
-  if (policy.stablecoinOnly) badges.push('Stablecoin only');
-  if (policy.blueChipOnly) badges.push('Blue-chip protocols');
-  if (policy.auditedOnly) badges.push('Audited proxy');
+  badges.push('USDC only');
+  badges.push('Arbitrum destination');
+  if (policy.morphoOnly) badges.push('Morpho only');
+  if (policy.redeemableOnly) badges.push('Redeemable only');
   badges.push(`Min APY ${parseNumeric(policy.minApy)?.toFixed(1) ?? '0.0'}%`);
   badges.push(`Min TVL ${formatCurrency(parseNumeric(policy.minTvlUsd))}`);
-  badges.push(`Min output ${formatCurrency(parseNumeric(policy.minOutputUsd))}`);
   badges.push(`Trigger spread ${parseNumeric(policy.minApySpread)?.toFixed(1) ?? '0.0'}%`);
   return badges;
 }
@@ -330,7 +347,6 @@ export function StrategyPage() {
 
   const chainsQuery = useLifiChains();
   const treasuryQuery = useTreasuryReport(TREASURY_SAFE_ADDRESS);
-  const automationMutation = useCreateTreasuryAutomationProposal();
   const [form, setForm] = useState<StrategyFormState>(INITIAL_FORM);
   const [policy, setPolicy] = useState<PolicyState>(INITIAL_POLICY);
   const [proposalInput, setProposalInput] = useState<Record<string, unknown> | null>(null);
@@ -339,6 +355,8 @@ export function StrategyPage() {
   const [proposalError, setProposalError] = useState<string>();
   const [isPreparingProposal, setIsPreparingProposal] = useState(false);
   const [isSubmittingProposal, setIsSubmittingProposal] = useState(false);
+  const [hasScannedYield, setHasScannedYield] = useState(false);
+  const [selectedVaultAddress, setSelectedVaultAddress] = useState<string>();
 
   const chains = chainsQuery.data?.data.chains ?? [];
 
@@ -411,6 +429,30 @@ export function StrategyPage() {
     [vaultEvaluations],
   );
   const rejectedVaults = useMemo(() => vaultEvaluations.filter((entry) => !entry.matched), [vaultEvaluations]);
+  const selectedVaultEvaluation = useMemo(
+    () => eligibleVaults.find((entry) => entry.vault.address === selectedVaultAddress) ?? eligibleVaults[0],
+    [eligibleVaults, selectedVaultAddress],
+  );
+  const selectedVault = selectedVaultEvaluation?.vault;
+
+  useEffect(() => {
+    if (eligibleVaults.length === 0) {
+      setSelectedVaultAddress(undefined);
+      return;
+    }
+
+    if (!selectedVaultAddress || !eligibleVaults.some((entry) => entry.vault.address === selectedVaultAddress)) {
+      setSelectedVaultAddress(eligibleVaults[0].vault.address);
+    }
+  }, [eligibleVaults, selectedVaultAddress]);
+
+  useEffect(() => {
+    setProposalPayload(null);
+    setProposalResult(null);
+    if (hasScannedYield && selectedVaultAddress) {
+      setProposalError('Vault selection changed. Refresh Best Yield to prepare a deposit route for the selected vault.');
+    }
+  }, [selectedVaultAddress]);
 
   const proposalCreateResult = isSnapshotCreateResult(proposalResult) ? proposalResult : null;
   const proposalId = proposalCreateResult?.proposal?.id;
@@ -419,9 +461,6 @@ export function StrategyPage() {
   const snapshotProposalUrl = proposalId
     ? `${resolveSnapshotFrontendBase(proposalCreateResult?.hubUrl)}/#/${proposalPayload?.space}/proposal/${proposalId}`
     : null;
-  const routeSummary = proposalPayload?.metadata?.routeSummary as
-    | {routeId?: string; routeSteps?: number}
-    | undefined;
   const routeResponseSummary = proposalPayload?.metadata?.routeResponseSummary as
     | {fromAmountUSD?: string | number | null; toAmountUSD?: string | number | null}
     | undefined;
@@ -439,7 +478,8 @@ export function StrategyPage() {
 
   const connectionsQuery = useLifiConnections(connectionQuery, Boolean(form.fromChainId && form.toChainId));
   const quoteMutation = useQuoteMutation();
-  const routesMutation = useRoutesMutation();
+  const executionTargetTokenAddress = selectedVault?.address ?? form.toTokenAddress;
+  const executionReceiverAddress = activeWalletAddress;
 
   const canSubmit =
     Boolean(form.fromChainId) &&
@@ -448,19 +488,40 @@ export function StrategyPage() {
     Boolean(form.toTokenAddress) &&
     Boolean(form.fromAmount);
 
+  useEffect(() => {
+    setHasScannedYield(false);
+  }, [
+    form.fromChainId,
+    form.toChainId,
+    form.fromTokenAddress,
+    form.toTokenAddress,
+    form.fromAmount,
+    policy.morphoOnly,
+    policy.redeemableOnly,
+    policy.minApy,
+    policy.minTvlUsd,
+    policy.minOutputUsd,
+    policy.minApySpread,
+  ]);
+
   const submitQuote = () => {
     if (!canSubmit) {
       return;
     }
 
+    setHasScannedYield(true);
+    setProposalPayload(null);
+    setProposalResult(null);
+    setProposalError(undefined);
+
     const payload: QuoteQuery = {
       fromChain: form.fromChainId,
       toChain: form.toChainId,
       fromToken: form.fromTokenAddress,
-      toToken: form.toTokenAddress,
+      toToken: executionTargetTokenAddress,
       fromAmount: form.fromAmount,
-      fromAddress: activeWalletAddress,
-      toAddress: activeWalletAddress,
+      fromAddress: TREASURY_SAFE_ADDRESS,
+      toAddress: executionReceiverAddress,
       order: 'CHEAPEST',
       slippage: 0.005,
     };
@@ -468,26 +529,17 @@ export function StrategyPage() {
     quoteMutation.mutate(payload);
   };
 
-  const submitRoutes = () => {
-    if (!canSubmit) {
-      return;
-    }
-
-    const payload: RoutesRequest = {
-      fromChainId: form.fromChainId,
-      toChainId: form.toChainId,
-      fromTokenAddress: form.fromTokenAddress,
-      toTokenAddress: form.toTokenAddress,
-      fromAmount: form.fromAmount,
-      fromAddress: activeWalletAddress,
-      toAddress: activeWalletAddress,
-    };
-
-    routesMutation.mutate(payload);
-  };
-
   const generateProposalPayload = async () => {
     try {
+      if (!selectedVaultEvaluation) {
+        setProposalError('Please scan yield options and select a vault first.');
+        return;
+      }
+      const quotedVaultAddress = quoteMutation.data?.data.action?.toToken?.address?.toLowerCase();
+      if (!quotedVaultAddress || quotedVaultAddress !== selectedVaultEvaluation.vault.address.toLowerCase()) {
+        setProposalError('Refresh Best Yield to prepare a LI.FI Composer deposit route for the selected vault.');
+        return;
+      }
       setProposalError(undefined);
       setIsPreparingProposal(true);
       setProposalResult(null);
@@ -495,10 +547,10 @@ export function StrategyPage() {
       const input = buildStrategyProposalInput({
         form,
         policy,
-        routes: routesMutation.data?.data.routes ?? [],
         walletAddress: activeWalletAddress,
         eligibleVaults,
         rejectedVaults,
+        selectedVaultEvaluation,
         quoteData: quoteMutation.data?.data,
         selectedFromToken,
         selectedToToken,
@@ -529,6 +581,7 @@ export function StrategyPage() {
       const createdProposal = (created.proposal as {id?: string; ipfs?: string} | undefined) ?? undefined;
 
       if (quoteData?.transactionRequest && bestEligibleVault && treasuryReport?.currentYieldingPosition) {
+        clearLastAutomationResult();
         writeGovernanceBridgeRecord({
           proposalId: createdProposal?.id,
           proposalIpfs: createdProposal?.ipfs,
@@ -539,12 +592,12 @@ export function StrategyPage() {
           status: 'submitted',
           approvalRule: {
             totalVoters: 3,
-            requiredForVotes: 2,
+            requiredForVotes: 1,
           },
           safePayload: {
             to: quoteData.transactionRequest.to,
             data: quoteData.transactionRequest.data,
-            value: normalizeSafeValue(quoteData.transactionRequest.value),
+            value: isUsdcToken(selectedFromToken) ? '0' : normalizeSafeValue(quoteData.transactionRequest.value),
           },
           trigger: {
             threshold: minApySpread,
@@ -563,115 +616,110 @@ export function StrategyPage() {
     }
   };
 
-  const createPendingSafeProposal = async () => {
-    if (!quoteData?.transactionRequest || !automationReady || !bestEligibleVault) {
-      return;
-    }
-
-    const payload = {
-      safePayload: {
-        to: quoteData.transactionRequest.to,
-        data: quoteData.transactionRequest.data,
-        value: normalizeSafeValue(quoteData.transactionRequest.value),
-      },
-      trigger: {
-        threshold: minApySpread,
-        currentApy: currentYieldingApy,
-        targetApy: bestEligibleVaultApy,
-        spread: liveApySpread,
-        currentLabel: currentYieldingLabel,
-        targetLabel: `${bestEligibleVault.name} · ${bestEligibleVault.protocol?.name || 'unknown'}`,
-      },
-    };
-
-    const result = await automationMutation.mutateAsync(payload);
-    writeLastAutomationResult({
-      ...result.data,
-      address: TREASURY_SAFE_ADDRESS,
-    });
-  };
-
-  if (chainsQuery.isPending || tokensQuery.isPending || vaultsQuery.isPending || treasuryQuery.isPending) {
+  if (chainsQuery.isPending || tokensQuery.isPending) {
     return <LoadingState title="Loading treasury policy manager" lines={6} />;
   }
 
-  const error = chainsQuery.error ?? tokensQuery.error ?? vaultsQuery.error ?? treasuryQuery.error;
-  if (error) {
+  const fatalMetadataError = chainsQuery.error ?? tokensQuery.error;
+  if (fatalMetadataError) {
     return (
       <ErrorState
         title="Unable to load strategy metadata"
-        message={error instanceof Error ? error.message : 'Unknown LI.FI error'}
+        message={fatalMetadataError instanceof Error ? fatalMetadataError.message : 'Unknown LI.FI error'}
       />
     );
   }
 
   const treasuryReport = treasuryQuery.data?.data.report;
   const quoteData = quoteMutation.data?.data;
-  const rawRoutes = routesMutation.data?.data.routes ?? [];
-  const routes = rawRoutes.filter((route) => {
-    const minOutput = parseNumeric(policy.minOutputUsd) ?? 0;
-    return (parseNumeric(route.toAmountUSD) ?? 0) >= minOutput;
-  });
+  const shouldShowScanResults = hasScannedYield && !quoteMutation.isPending;
   const currentYieldingApy = treasuryReport?.currentYieldingPosition?.apy ?? 0;
   const currentYieldingLabel = treasuryReport?.currentYieldingPosition
     ? `${treasuryReport.currentYieldingPosition.venueLabel} · ${treasuryReport.currentYieldingPosition.assetSymbol}`
     : undefined;
-  const bestEligibleVault = eligibleVaults[0]?.vault;
+  const bestEligibleVault = selectedVault;
   const bestEligibleVaultApy = bestEligibleVault ? getVaultApy(bestEligibleVault) : 0;
   const minApySpread = parseNumeric(policy.minApySpread) ?? 0;
   const liveApySpread = bestEligibleVaultApy - currentYieldingApy;
-  const automationProposal = automationMutation.data?.data.proposal;
-  const safeAppUrl = automationProposal?.safeAddress
-    ? `https://app.safe.global/home?safe=base:${automationProposal.safeAddress}`
-    : null;
+  const hasBetterEligibleVault = Boolean(bestEligibleVault) && liveApySpread > 0;
   const automationReady =
     Boolean(treasuryReport?.currentYieldingPosition) &&
     Boolean(bestEligibleVault) &&
     liveApySpread >= minApySpread &&
     Boolean(quoteData?.transactionRequest?.to && quoteData?.transactionRequest?.data);
   const connections = connectionsQuery.data?.data.connections ?? [];
-  const mutationError = quoteMutation.error ?? routesMutation.error ?? automationMutation.error;
+  const mutationError = quoteMutation.error;
+  const metadataWarnings = [
+    treasuryQuery.error
+      ? {
+          key: 'treasury',
+          title: 'Treasury baseline unavailable',
+          message: treasuryQuery.error instanceof Error ? treasuryQuery.error.message : 'Treasury report request failed.',
+          actionLabel: treasuryQuery.isRefetching ? 'Retrying...' : 'Retry treasury report',
+          onRetry: () => void treasuryQuery.refetch(),
+          disabled: treasuryQuery.isRefetching,
+        }
+      : null,
+    vaultsQuery.error
+      ? {
+          key: 'vaults',
+          title: 'Earn vault catalog timed out',
+          message: vaultsQuery.error instanceof Error ? vaultsQuery.error.message : 'Earn vault request failed.',
+          actionLabel: vaultsQuery.isRefetching ? 'Retrying...' : 'Retry vaults',
+          onRetry: () => void vaultsQuery.refetch(),
+          disabled: vaultsQuery.isRefetching,
+        }
+      : null,
+    connectionsQuery.error
+      ? {
+          key: 'connections',
+          title: 'Lane availability lookup failed',
+          message: connectionsQuery.error instanceof Error ? connectionsQuery.error.message : 'Connection lookup failed.',
+          actionLabel: connectionsQuery.isRefetching ? 'Retrying...' : 'Retry lanes',
+          onRetry: () => void connectionsQuery.refetch(),
+          disabled: connectionsQuery.isRefetching,
+        }
+      : null,
+  ].filter(Boolean) as Array<{
+    key: string;
+    title: string;
+    message: string;
+    actionLabel: string;
+    onRetry: () => void;
+    disabled: boolean;
+  }>;
   const executionTimeline: ExecutionTimelineItem[] = [
     {
       id: 'policy',
-      label: 'Policy',
-      title: eligibleVaults.length > 0 ? 'Policy-qualified vaults discovered' : 'Policy filter waiting for candidates',
-      details: eligibleVaults.length > 0 ? `${eligibleVaults.length} vault(s) matched treasury policy on chain ${form.toChainId}.` : 'Adjust policy or fetch vault candidates to continue.',
-      done: eligibleVaults.length > 0,
+      label: 'Step 1',
+      title: 'Screen Arbitrum Morpho vaults for USDC',
+      details: 'The demo limits candidates to USDC-compatible, Morpho-based, redeemable vaults that satisfy the minimum APY and TVL thresholds.',
     },
     {
       id: 'payload',
-      label: 'Governance',
-      title: proposalPayload ? 'Snapshot payload prepared' : 'Snapshot payload pending',
-      details: proposalPayload ? `Policy package mapped to Safe ${shortenAddress(TREASURY_SAFE_ADDRESS)} with eligible vault context.` : 'Generate payload to package route + vault policy as a proposal.',
-      done: Boolean(proposalPayload),
+      label: 'Step 2',
+      title: 'Generate a Snapshot payload from the selected vault',
+      details: 'After a vault is selected, the app packages the policy context, selected venue, and LI.FI route summary into a proposal draft.',
     },
     {
       id: 'snapshot',
-      label: 'Snapshot',
-      title: proposalId ? 'Proposal created on Snapshot' : 'Submit proposal to Snapshot',
-      details: proposalId ? `Proposal ${shortenAddress(proposalId)} created by ${shortenAddress(proposalSigner)}.` : 'Use backend signer to create the governance vote.',
-      done: Boolean(proposalId),
+      label: 'Step 3',
+      title: 'Collect Snapshot approval from treasury owners',
+      details: 'Owners vote on the generated proposal. Once the approval rule is met, the proposal is treated as governance-approved.',
     },
     {
       id: 'approve',
-      label: 'Safe',
-      title: automationProposal ? 'Pending Safe proposal created' : 'Safe proposal awaiting trigger',
-      details: automationProposal
-        ? `Safe proposal ${shortenAddress(automationProposal.safeTxHash)} is now waiting for signer approvals.`
-        : automationReady
-          ? 'Trigger is satisfied. Create the pending Safe proposal from the automation panel.'
-          : 'The APY spread rule has not fired yet for the current treasury baseline.',
-      done: Boolean(automationProposal),
+      label: 'Step 4',
+      title: 'Create a Safe proposal for the approved route',
+      details: 'Governance approval hands the exact LI.FI route to Safe so owners can inspect and confirm the calldata before execution.',
     },
     {
       id: 'execute',
-      label: 'Execution',
-      title: automationProposal ? 'Execution ready after Safe approvals' : 'Execution handoff pending',
-      details: eligibleVaults[0]
-        ? `Next destination is ${eligibleVaults[0].vault.name}. Once Safe signatures clear, the LI.FI payload can be executed.`
-        : 'No eligible vault is selected yet for execution.',
-      done: Boolean(automationProposal),
+      label: 'Step 5',
+      title: 'Execute the bridge and deposit into the selected vault',
+      details: selectedVault
+        ? `Execution sends treasury funds through LI.FI and ends in ${selectedVault.name}, minting vault shares to the configured receiver.`
+        : 'Execution sends treasury funds through LI.FI and ends in the selected Morpho vault, minting vault shares to the configured receiver.',
     },
   ];
 
@@ -680,7 +728,7 @@ export function StrategyPage() {
       <PageHeader
         eyebrow="Yield Builder"
         title="DAO Yield Policy Manager"
-        description="Compare the live treasury baseline against policy-qualified vaults, then turn the winner into governance and Safe actions."
+        description="Compare the live treasury baseline against policy-qualified vaults, then prepare governance actions only when a meaningfully better vault appears."
         actions={
           <>
             <Link to="/dashboard" className="aurora-button-secondary px-4 py-2 text-sm">
@@ -691,9 +739,45 @@ export function StrategyPage() {
             </Link>
           </>
         }
-      />
+        />
 
-      <div className="grid gap-6 md:grid-cols-3">
+        {metadataWarnings.length > 0 ? (
+          <GlassPanel className="border border-amber-200/80 bg-amber-50/70 p-5 md:p-6">
+            <div className="flex flex-col gap-4">
+              <div>
+                <p className="aurora-kicker text-amber-800">Live Data Warnings</p>
+                <h2 className="mt-2 text-xl font-extrabold text-slate-900">Some live integrations are slow right now</h2>
+                <p className="mt-2 max-w-3xl text-sm font-medium text-slate-600">
+                  The Strategy page can keep working with partial data. Retry only the source that timed out instead of
+                  dropping the whole workflow.
+                </p>
+              </div>
+              <div className="grid gap-3">
+                {metadataWarnings.map((warning) => (
+                  <div key={warning.key} className="rounded-2xl border border-amber-200/80 bg-white/70 p-4">
+                    <div className="flex flex-col gap-3 md:flex-row md:items-start md:justify-between">
+                      <div>
+                        <p className="text-sm font-bold text-slate-900">{warning.title}</p>
+                        <p className="mt-1 text-sm font-medium text-slate-600">{warning.message}</p>
+                      </div>
+                      <button
+                        type="button"
+                        className="inline-flex items-center justify-center gap-2 rounded-xl bg-amber-100 px-4 py-2 text-sm font-bold text-amber-900 transition-colors hover:bg-amber-200 disabled:cursor-not-allowed disabled:opacity-70"
+                        onClick={warning.onRetry}
+                        disabled={warning.disabled}
+                      >
+                        <RefreshCw size={14} className={warning.disabled ? 'animate-spin' : ''} />
+                        {warning.actionLabel}
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </GlassPanel>
+        ) : null}
+  
+        <div className="grid gap-6 md:grid-cols-3">
         <GlassPanel className="p-6 md:p-8">
           <p className="aurora-kicker">Policy-Scoped TVL</p>
           <p className="mt-2 text-3xl font-extrabold text-slate-900">
@@ -701,11 +785,13 @@ export function StrategyPage() {
           </p>
           <p className="mt-2 text-sm font-medium text-on-surface-variant">Across matched treasury vault candidates</p>
         </GlassPanel>
-        <GlassPanel className="border-l-4 border-secondary p-6 md:p-8">
-          <p className="aurora-kicker">Liquid Treasury Reserve</p>
-          <p className="mt-2 text-3xl font-extrabold text-secondary">{formatCurrency(treasuryReport?.idleValueUsd)}</p>
-          <p className="mt-2 text-sm font-medium text-secondary-dim">Live idle capital available for redeployment</p>
-        </GlassPanel>
+          <GlassPanel className="border-l-4 border-secondary p-6 md:p-8">
+            <p className="aurora-kicker">Liquid Treasury Reserve</p>
+            <p className="mt-2 text-3xl font-extrabold text-secondary">{treasuryReport ? formatCurrency(treasuryReport.idleValueUsd) : '--'}</p>
+            <p className="mt-2 text-sm font-medium text-secondary-dim">
+              {treasuryReport ? 'Live idle capital available for redeployment' : 'Treasury baseline is temporarily unavailable.'}
+            </p>
+          </GlassPanel>
         <GlassPanel className="border-l-4 border-primary p-6 md:p-8">
           <p className="aurora-kicker">APY Spread Trigger</p>
           <p className="mt-2 text-3xl font-extrabold text-primary">{formatPercent(liveApySpread)}</p>
@@ -715,73 +801,37 @@ export function StrategyPage() {
         </GlassPanel>
       </div>
 
-      <div className="grid gap-6 xl:grid-cols-[1.1fr_0.9fr]">
+      <div className="grid items-start gap-6 xl:grid-cols-[minmax(0,1.45fr)_minmax(320px,0.82fr)]">
         <GlassPanel className="space-y-6 p-6 md:p-8">
-          <h2 className="text-2xl font-extrabold text-slate-900">Treasury Policy Inputs</h2>
+          <h2 className="text-2xl font-extrabold text-slate-900">Vault Screening Rules</h2>
 
-          <div className="grid gap-4 md:grid-cols-2">
-            <label className="text-sm font-bold text-slate-900">
-              From Chain
-              <select
-                className="aurora-input mt-2"
-                value={form.fromChainId}
-                onChange={(event) => setForm((prev) => ({...prev, fromChainId: event.target.value}))}
-              >
-                {chains.map((chain) => (
-                  <option key={chain.id} value={String(chain.id)}>
-                    {chain.name} ({chain.id})
-                  </option>
-                ))}
-              </select>
-            </label>
+          <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
+            <div className="rounded-2xl border border-white/70 bg-white/45 p-4">
+              <p className="text-[11px] font-black uppercase tracking-[0.16em] text-slate-500">Treasury Chain</p>
+              <p className="mt-2 text-sm font-bold text-slate-900">Base ({form.fromChainId})</p>
+              <p className="mt-1 text-xs font-medium text-on-surface-variant">Source treasury for this demo flow.</p>
+            </div>
 
-            <label className="text-sm font-bold text-slate-900">
-              To Chain
-              <select
-                className="aurora-input mt-2"
-                value={form.toChainId}
-                onChange={(event) => setForm((prev) => ({...prev, toChainId: event.target.value}))}
-              >
-                {chains.map((chain) => (
-                  <option key={chain.id} value={String(chain.id)}>
-                    {chain.name} ({chain.id})
-                  </option>
-                ))}
-              </select>
-            </label>
+            <div className="rounded-2xl border border-white/70 bg-white/45 p-4">
+              <p className="text-[11px] font-black uppercase tracking-[0.16em] text-slate-500">Asset</p>
+              <p className="mt-2 text-sm font-bold text-slate-900">{selectedFromToken?.symbol ?? 'USDC'}</p>
+              <p className="mt-1 text-xs font-medium text-on-surface-variant">Single-asset treasury deployment scope.</p>
+            </div>
 
-            <label className="text-sm font-bold text-slate-900">
-              Asset To Deploy
-              <select
-                className="aurora-input mt-2"
-                value={form.fromTokenAddress}
-                onChange={(event) => setForm((prev) => ({...prev, fromTokenAddress: event.target.value}))}
-              >
-                {fromTokens.map((token) => (
-                  <option key={token.address} value={token.address}>
-                    {token.symbol} ({shortenAddress(token.address)})
-                  </option>
-                ))}
-              </select>
-            </label>
+            <div className="rounded-2xl border border-white/70 bg-white/45 p-4">
+              <p className="text-[11px] font-black uppercase tracking-[0.16em] text-slate-500">Destination Chain</p>
+              <p className="mt-2 text-sm font-bold text-slate-900">Arbitrum ({form.toChainId})</p>
+              <p className="mt-1 text-xs font-medium text-on-surface-variant">Target chain for vault discovery and deposit.</p>
+            </div>
 
-            <label className="text-sm font-bold text-slate-900">
-              Target Asset
-              <select
-                className="aurora-input mt-2"
-                value={form.toTokenAddress}
-                onChange={(event) => setForm((prev) => ({...prev, toTokenAddress: event.target.value}))}
-              >
-                {toTokens.map((token) => (
-                  <option key={token.address} value={token.address}>
-                    {token.symbol} ({shortenAddress(token.address)})
-                  </option>
-                ))}
-              </select>
-            </label>
+            <div className="rounded-2xl border border-white/70 bg-white/45 p-4">
+              <p className="text-[11px] font-black uppercase tracking-[0.16em] text-slate-500">Protocol Allowlist</p>
+              <p className="mt-2 text-sm font-bold text-slate-900">Morpho</p>
+              <p className="mt-1 text-xs font-medium text-on-surface-variant">Execution scope is intentionally pinned to Morpho vaults.</p>
+            </div>
           </div>
 
-          <div className="grid gap-4 md:grid-cols-4">
+          <div className="grid gap-4 md:grid-cols-3">
             <label className="block text-sm font-bold text-slate-900">
               Deploy Amount (raw)
               <input
@@ -789,6 +839,9 @@ export function StrategyPage() {
                 value={form.fromAmount}
                 onChange={(event) => setForm((prev) => ({...prev, fromAmount: event.target.value.trim()}))}
               />
+              <p className="mt-1 text-xs font-medium text-on-surface-variant">
+                Uses token base units. For USDC, `1` = 0.000001 USDC, `100` = 0.0001 USDC, and `2000` = 0.002 USDC.
+              </p>
             </label>
 
             <label className="block text-sm font-bold text-slate-900">
@@ -809,14 +862,16 @@ export function StrategyPage() {
               />
             </label>
 
-            <label className="block text-sm font-bold text-slate-900">
-              Trigger Spread (%)
-              <input
-                className="aurora-input mt-2"
-                value={policy.minApySpread}
-                onChange={(event) => setPolicy((prev) => ({...prev, minApySpread: event.target.value.trim()}))}
-              />
-            </label>
+            <div className={`rounded-2xl border px-4 py-3 text-left text-sm font-bold transition ${policy.redeemableOnly ? 'border-emerald-300 bg-emerald-50 text-emerald-900' : 'border-slate-200 bg-white/60 text-slate-700'}`}>
+              <p>Redeemable Only</p>
+              <button
+                type="button"
+                onClick={() => setPolicy((prev) => ({...prev, redeemableOnly: !prev.redeemableOnly}))}
+                className="mt-3 aurora-button-secondary px-3 py-1.5 text-xs"
+              >
+                {policy.redeemableOnly ? 'On' : 'Off'}
+              </button>
+            </div>
           </div>
 
           <div className="rounded-2xl border border-white/70 bg-white/45 p-4">
@@ -833,36 +888,16 @@ export function StrategyPage() {
                 ))}
               </div>
             </div>
-            <div className="mt-4 grid gap-3 md:grid-cols-4">
-              <button
-                type="button"
-                onClick={() => setPolicy((prev) => ({...prev, stablecoinOnly: !prev.stablecoinOnly}))}
-                className={`rounded-2xl border px-4 py-3 text-left text-sm font-bold transition ${policy.stablecoinOnly ? 'border-emerald-300 bg-emerald-50 text-emerald-900' : 'border-slate-200 bg-white/60 text-slate-700'}`}
-              >
-                Stablecoin Only
-              </button>
-              <button
-                type="button"
-                onClick={() => setPolicy((prev) => ({...prev, blueChipOnly: !prev.blueChipOnly}))}
-                className={`rounded-2xl border px-4 py-3 text-left text-sm font-bold transition ${policy.blueChipOnly ? 'border-emerald-300 bg-emerald-50 text-emerald-900' : 'border-slate-200 bg-white/60 text-slate-700'}`}
-              >
-                Blue-chip Protocols
-              </button>
-              <button
-                type="button"
-                onClick={() => setPolicy((prev) => ({...prev, auditedOnly: !prev.auditedOnly}))}
-                className={`rounded-2xl border px-4 py-3 text-left text-sm font-bold transition ${policy.auditedOnly ? 'border-emerald-300 bg-emerald-50 text-emerald-900' : 'border-slate-200 bg-white/60 text-slate-700'}`}
-              >
-                Audited Proxy
-              </button>
-              <label className="rounded-2xl border border-slate-200 bg-white/60 px-4 py-3 text-left text-sm font-bold text-slate-700">
-                Min Output (USD)
-                <input
-                  className="mt-2 w-full bg-transparent text-sm font-semibold outline-none"
-                  value={policy.minOutputUsd}
-                  onChange={(event) => setPolicy((prev) => ({...prev, minOutputUsd: event.target.value.trim()}))}
-                />
-              </label>
+            <div className="mt-4 grid gap-3 md:grid-cols-3">
+              <div className="rounded-2xl border border-emerald-200 bg-emerald-50/80 px-4 py-3 text-sm font-bold text-emerald-900">
+                USDC-only asset filter
+              </div>
+              <div className="rounded-2xl border border-emerald-200 bg-emerald-50/80 px-4 py-3 text-sm font-bold text-emerald-900">
+                Morpho execution scope
+              </div>
+              <div className="rounded-2xl border border-emerald-200 bg-emerald-50/80 px-4 py-3 text-sm font-bold text-emerald-900">
+                Arbitrum vault destination
+              </div>
             </div>
           </div>
 
@@ -871,29 +906,51 @@ export function StrategyPage() {
               <div>
                 <h3 className="text-sm font-extrabold uppercase tracking-[0.14em] text-on-surface-variant">Live Treasury Baseline</h3>
                 <p className="mt-2 text-sm font-medium text-on-surface-variant">
-                  Compare the current deployed APY against the best policy-qualified vault before creating the next Safe action.
+                  {hasBetterEligibleVault
+                    ? 'Compare the current deployed APY against the best policy-qualified vault before moving treasury capital.'
+                    : 'The current deployed APY is still better than every policy-qualified vault, so no new move should be proposed right now.'}
                 </p>
               </div>
               <div className="flex flex-wrap gap-2">
                 <span className="rounded-full bg-slate-900/6 px-3 py-1 text-xs font-bold text-slate-700">
                   Current {formatPercent(currentYieldingApy)}
                 </span>
-                <span className="rounded-full bg-emerald-100 px-3 py-1 text-xs font-bold text-emerald-800">
-                  Best candidate {formatPercent(bestEligibleVaultApy)}
+                <span className={`rounded-full px-3 py-1 text-xs font-bold ${hasBetterEligibleVault ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-200 text-slate-700'}`}>
+                  Best eligible {formatPercent(bestEligibleVaultApy)}
                 </span>
               </div>
             </div>
-            <div className="mt-4 grid gap-3 md:grid-cols-2">
+            <div className="mt-4 grid gap-3 lg:grid-cols-3">
               <div className="rounded-2xl bg-white/55 p-4">
                 <p className="text-[11px] font-black uppercase tracking-[0.16em] text-slate-500">Current Position</p>
                 <p className="mt-2 text-sm font-bold text-slate-900">{currentYieldingLabel ?? 'No live yielding baseline yet'}</p>
               </div>
               <div className="rounded-2xl bg-white/55 p-4">
-                <p className="text-[11px] font-black uppercase tracking-[0.16em] text-slate-500">Automation Rule</p>
+                <p className="text-[11px] font-black uppercase tracking-[0.16em] text-slate-500">Best Qualified Vault</p>
+                <p className="mt-2 text-sm font-bold text-slate-900">
+                  {bestEligibleVault ? `${bestEligibleVault.name} · ${formatPercent(bestEligibleVaultApy)}` : 'No policy-qualified vault found'}
+                </p>
+                {bestEligibleVault ? (
+                  <p className="mt-2 break-all text-xs font-semibold text-on-surface-variant">
+                    {bestEligibleVault.address}
+                  </p>
+                ) : null}
+              </div>
+              <div className="rounded-2xl bg-white/55 p-4">
+                <p className="text-[11px] font-black uppercase tracking-[0.16em] text-slate-500">Trigger Rule</p>
                 <p className="mt-2 text-sm font-bold text-slate-900">
                   {automationReady
-                    ? `Spread ${formatPercent(liveApySpread)} crossed the ${formatPercent(minApySpread)} trigger.`
-                    : `Needs ${formatPercent(minApySpread)} spread before a Safe proposal is created.`}
+                    ? `candidate APY - current APY = ${formatPercent(liveApySpread)} >= ${formatPercent(minApySpread)}`
+                    : hasBetterEligibleVault
+                      ? `candidate APY - current APY = ${formatPercent(liveApySpread)}; needs ${formatPercent(minApySpread)}`
+                    : 'No higher-yield policy-qualified vault is available'}
+                </p>
+              </div>
+              <div className="rounded-2xl bg-white/55 p-4 lg:col-span-3">
+                <p className="text-[11px] font-black uppercase tracking-[0.16em] text-slate-500">Vault Shares Receiver</p>
+                <p className="mt-2 break-all text-sm font-bold text-slate-900">{executionReceiverAddress}</p>
+                <p className="mt-1 text-xs font-medium text-on-surface-variant">
+                  LI.FI Composer will route the assets into the selected vault and mint the resulting vault position to this address.
                 </p>
               </div>
             </div>
@@ -906,15 +963,7 @@ export function StrategyPage() {
               onClick={submitQuote}
               disabled={!canSubmit || quoteMutation.isPending}
             >
-              {quoteMutation.isPending ? 'Running quote...' : 'Find Best Yield'}
-            </button>
-            <button
-              className="aurora-button-secondary px-5 py-2.5 text-sm"
-              type="button"
-              onClick={submitRoutes}
-              disabled={!canSubmit || routesMutation.isPending}
-            >
-              {routesMutation.isPending ? 'Running routes...' : 'Optimize All Assets'}
+              {quoteMutation.isPending ? 'Scanning best yield...' : hasScannedYield ? 'Refresh Best Yield' : 'Find Best Yield'}
             </button>
           </div>
 
@@ -925,14 +974,62 @@ export function StrategyPage() {
             />
           ) : null}
 
-          <div className="grid gap-4 lg:grid-cols-2">
-            <div className="space-y-3">
-              <h3 className="text-sm font-extrabold uppercase tracking-[0.14em] text-on-surface-variant">Eligible Vaults</h3>
-              {eligibleVaults.length === 0 ? (
-                <EmptyState title="No vaults matched" message="Relax one policy rule or switch target chain / asset to surface candidates." />
-              ) : (
-                eligibleVaults.slice(0, 3).map(({vault, reasons}, index) => (
-                  <div key={vault.address} className="rounded-2xl bg-white/45 p-4">
+          {quoteMutation.isPending ? (
+            <div className="rounded-2xl border border-teal-200/80 bg-teal-50/70 p-4">
+              <p className="text-sm font-bold text-slate-900">Scanning policy-fit yield options...</p>
+              <p className="mt-2 text-sm font-medium text-slate-600">
+                We&apos;re checking the current quote context and then comparing it against eligible vaults on the target chain.
+              </p>
+            </div>
+          ) : null}
+
+          {shouldShowScanResults ? (
+            <div className="rounded-2xl border border-emerald-200/80 bg-emerald-50/70 p-4">
+              <p className="text-sm font-black uppercase tracking-[0.14em] text-emerald-700">Scan Result</p>
+              <p className="mt-2 text-lg font-extrabold text-slate-900">
+                {bestEligibleVault ? `${bestEligibleVault.name} is currently selected for proposal at ${formatPercent(bestEligibleVaultApy)}.` : 'No policy-qualified vault matched the current rules.'}
+              </p>
+              <p className="mt-2 text-sm font-medium text-slate-600">
+                {bestEligibleVault
+                  ? hasBetterEligibleVault
+                    ? `This beats the current treasury baseline by ${formatPercent(liveApySpread)}.`
+                    : `This does not beat the current treasury baseline of ${formatPercent(currentYieldingApy)}.`
+                  : 'Try relaxing one policy rule or switching the target chain or asset.'}
+              </p>
+              {bestEligibleVault ? (
+                <p className="mt-2 break-all text-xs font-semibold text-slate-600">
+                  Proposal target vault: {bestEligibleVault.address}
+                </p>
+              ) : null}
+            </div>
+          ) : (
+            <div className="rounded-2xl border border-dashed border-slate-300/90 bg-white/35 p-4">
+              <p className="text-sm font-bold text-slate-900">Run the yield scan to reveal the best candidate.</p>
+              <p className="mt-2 text-sm font-medium text-slate-600">
+                The vault list stays hidden until you click Find Best Yield, so the action has a clear before-and-after state.
+              </p>
+            </div>
+          )}
+
+          {shouldShowScanResults ? (
+          <div className="grid gap-4 xl:grid-cols-[minmax(0,1.15fr)_minmax(0,0.85fr)]">
+              <div className="space-y-3">
+                <h3 className="text-sm font-extrabold uppercase tracking-[0.14em] text-on-surface-variant">Eligible Vaults</h3>
+                {vaultsQuery.error ? (
+                  <EmptyState
+                    title="Vault catalog unavailable"
+                    message="The live Earn catalog timed out. Retry the vault lookup above or continue with the rest of the workflow."
+                  />
+                ) : eligibleVaults.length === 0 ? (
+                  <EmptyState title="No vaults matched" message="Relax one policy rule or switch target chain / asset to surface candidates." />
+                ) : (
+                  eligibleVaults.slice(0, 3).map(({vault, reasons}, index) => {
+                    const isSelected = vault.address === selectedVaultAddress;
+                    return (
+                  <div
+                    key={vault.address}
+                    className={`rounded-2xl p-4 transition ${isSelected ? 'border border-emerald-300 bg-emerald-50/85 shadow-[0_18px_36px_-28px_rgba(5,150,105,0.55)]' : 'bg-white/45'}`}
+                  >
                     <div className="flex items-start justify-between gap-3">
                       <div>
                         <p className="text-sm font-bold text-slate-900">{index + 1}. {vault.name}</p>
@@ -948,13 +1045,30 @@ export function StrategyPage() {
                       <span className="rounded-full bg-slate-900/6 px-3 py-1 text-[11px] font-bold text-slate-700">Redeemable {vault.isRedeemable ? 'Yes' : 'No'}</span>
                       <span className="rounded-full bg-slate-900/6 px-3 py-1 text-[11px] font-bold text-slate-700">{getUnderlyingSymbols(vault).join(', ') || 'Unknown underlying'}</span>
                     </div>
+                    <p className="mt-3 break-all text-[11px] font-semibold text-on-surface-variant">
+                      Vault Address: {vault.address}
+                    </p>
+                    <div className="mt-3 flex flex-wrap items-center gap-3">
+                      <button
+                        type="button"
+                        className={isSelected ? 'aurora-button-primary px-4 py-2 text-sm' : 'aurora-button-secondary px-4 py-2 text-sm'}
+                        onClick={() => setSelectedVaultAddress(vault.address)}
+                      >
+                        {isSelected ? 'Selected For Proposal' : 'Use This Vault'}
+                      </button>
+                      {isSelected ? (
+                        <span className="rounded-full bg-emerald-100 px-3 py-1 text-[11px] font-bold text-emerald-800">
+                          Proposal target
+                        </span>
+                      ) : null}
+                    </div>
                     <ul className="mt-3 space-y-1 text-xs font-medium text-on-surface-variant">
                       {reasons.slice(0, 3).map((reason) => (
                         <li key={reason}>• {reason}</li>
                       ))}
                     </ul>
                   </div>
-                ))
+                )})
               )}
             </div>
 
@@ -977,30 +1091,12 @@ export function StrategyPage() {
               )}
             </div>
           </div>
-
-          <div className="space-y-3">
-            <h3 className="text-sm font-extrabold uppercase tracking-[0.14em] text-on-surface-variant">Recommended Strategies</h3>
-            {routes.length === 0 ? (
-              <EmptyState title="No routes yet" message="Run quote and routes to populate strategy candidates." />
-            ) : (
-              routes.slice(0, 3).map((route, index) => (
-                <div key={route.id ?? index} className="rounded-2xl bg-white/45 p-4">
-                  <div className="flex items-start justify-between gap-3">
-                    <div>
-                      <p className="text-sm font-bold text-slate-900">Route #{index + 1}</p>
-                      <p className="mt-1 text-xs font-medium text-on-surface-variant">Steps: {route.steps?.length ?? 0} · To USD: {formatCurrency(parseNumeric(route.toAmountUSD))}</p>
-                    </div>
-                    <span className="rounded-full bg-teal-950/8 px-3 py-1 text-[11px] font-bold text-teal-800">Policy-fit route</span>
-                  </div>
-                </div>
-              ))
-            )}
-          </div>
+          ) : null}
 
           <div className="space-y-3 rounded-2xl bg-white/35 p-4">
             <h3 className="text-sm font-extrabold uppercase tracking-[0.14em] text-on-surface-variant">Automation Trigger</h3>
             <p className="text-sm font-medium text-on-surface-variant">
-              Minimal automation rule: when a policy-qualified vault beats the current treasury APY by the configured spread, generate a pending Safe proposal.
+              A Safe action should only appear when best eligible APY minus current APY is greater than or equal to the trigger spread.
             </p>
             <div className="grid gap-3 md:grid-cols-3">
               <div className="rounded-2xl bg-white/65 p-4">
@@ -1016,38 +1112,16 @@ export function StrategyPage() {
                 <p className="mt-2 text-sm font-bold text-slate-900">{formatPercent(liveApySpread)}</p>
               </div>
             </div>
-            <div className="flex flex-wrap gap-3">
-              <button
-                type="button"
-                className="aurora-button-primary px-4 py-2 text-sm"
-                onClick={() => void createPendingSafeProposal()}
-                disabled={!automationReady || automationMutation.isPending}
-              >
-                {automationMutation.isPending ? 'Creating Safe proposal...' : 'Create Pending Safe Proposal'}
-              </button>
+            <div className="flex flex-wrap items-center gap-3">
               <span className={`rounded-full px-3 py-1 text-xs font-bold ${automationReady ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-200 text-slate-700'}`}>
                 {automationReady ? 'Trigger met' : 'Trigger not met'}
               </span>
+              <p className="text-xs font-medium text-on-surface-variant">
+                {automationReady
+                  ? 'A higher-yield policy-fit opportunity exists.'
+                  : 'Create Pending Safe Proposal is hidden until the treasury baseline is beaten by a meaningful spread.'}
+              </p>
             </div>
-              {automationProposal ? (
-                <div className="rounded-2xl border border-emerald-200/70 bg-emerald-50/90 p-4">
-                  <p className="text-xs font-black uppercase tracking-[0.16em] text-emerald-700">Safe Proposal Created</p>
-                  <p className="mt-2 text-sm font-bold text-slate-900">Hash {shortenAddress(automationProposal.safeTxHash)}</p>
-                  <p className="mt-2 text-xs font-medium text-slate-600">
-                    Step 3 complete: pending signature collection on Safe {shortenAddress(automationProposal.safeAddress)}.
-                  </p>
-                  <div className="mt-3 flex flex-wrap gap-3">
-                    {safeAppUrl ? (
-                      <a href={safeAppUrl} target="_blank" rel="noreferrer" className="aurora-button-primary px-4 py-2 text-sm">
-                        Open Safe
-                      </a>
-                    ) : null}
-                    <Link to="/history" className="aurora-button-secondary px-4 py-2 text-sm">
-                      Open Execution Result
-                    </Link>
-                  </div>
-                </div>
-              ) : null}
           </div>
 
           <div className="space-y-3 rounded-2xl bg-white/35 p-4">
@@ -1088,7 +1162,7 @@ export function StrategyPage() {
                     <p className="text-xs font-black uppercase tracking-[0.18em] text-emerald-700">Proposal Draft Ready</p>
                     <h4 className="mt-2 text-xl font-extrabold text-slate-900">{proposalPayload.title}</h4>
                     <p className="mt-2 max-w-2xl text-sm font-medium text-slate-600">
-                      Governance payload now includes treasury policy, matched vaults, and execution-ready route context.
+                      Governance payload now includes treasury policy, matched vaults, and the single-asset execution context.
                     </p>
                   </div>
                   <div className="rounded-full bg-emerald-600 px-3 py-1 text-xs font-bold uppercase tracking-[0.16em] text-white">
@@ -1127,9 +1201,9 @@ export function StrategyPage() {
                     </p>
                   </div>
                   <div className="rounded-2xl bg-slate-950/[0.04] p-4">
-                    <p className="text-[11px] font-black uppercase tracking-[0.16em] text-slate-500">Route Summary</p>
+                    <p className="text-[11px] font-black uppercase tracking-[0.16em] text-slate-500">Execution Path</p>
                     <p className="mt-2 text-sm font-semibold text-slate-900">
-                      {routeSummary?.routeSteps ?? 0} step(s) · {routeSummary?.routeId ? shortenAddress(routeSummary.routeId) : 'No route id'}
+                      Direct single-asset flow · {routeResponseSummary?.toAmountUSD ? formatProposalUsd(parseNumeric(routeResponseSummary.toAmountUSD)) : 'No quote yet'}
                     </p>
                   </div>
                 </div>
@@ -1204,29 +1278,50 @@ export function StrategyPage() {
           </div>
         </GlassPanel>
 
-        <GlassPanel className="space-y-6 p-6 md:p-8">
-          <h2 className="text-2xl font-extrabold text-slate-900">Execution Pipeline</h2>
+        <GlassPanel className="space-y-6 p-6 md:sticky md:top-24 md:p-8">
+          <div className="rounded-2xl border border-white/70 bg-white/45 p-4">
+            <p className="aurora-kicker">Decision Summary</p>
+            <div className="mt-4 grid gap-3">
+              <div className="rounded-2xl bg-white/65 p-4">
+                <p className="text-[11px] font-black uppercase tracking-[0.16em] text-slate-500">Current vs Best Eligible</p>
+                <p className="mt-2 text-sm font-bold text-slate-900">
+                  {formatPercent(currentYieldingApy)} vs {formatPercent(bestEligibleVaultApy)}
+                </p>
+              </div>
+              <div className="rounded-2xl bg-white/65 p-4">
+                <p className="text-[11px] font-black uppercase tracking-[0.16em] text-slate-500">Recommendation</p>
+                <p className="mt-2 text-sm font-bold text-slate-900">
+                  {hasBetterEligibleVault ? 'Best eligible vault beats the current baseline.' : 'Stay on the current treasury position for now.'}
+                </p>
+              </div>
+              <div className="rounded-2xl bg-white/65 p-4">
+                <p className="text-[11px] font-black uppercase tracking-[0.16em] text-slate-500">Safe Proposal Button</p>
+                <p className="mt-2 text-sm font-bold text-slate-900">
+                  {automationReady ? 'Still hidden in this demo to avoid a misleading action.' : 'Hidden until a real higher-yield trigger appears.'}
+                </p>
+              </div>
+            </div>
+          </div>
+          <h2 className="text-2xl font-extrabold text-slate-900">How This Demo Executes</h2>
+          <p className="text-sm font-medium text-on-surface-variant">
+            This is a static flow explainer for the demo. Live status is shown in the strategy, governance, and Safe queue panels instead of here.
+          </p>
           <div className="space-y-4">
             {executionTimeline.map((item, index) => (
               <div
                 key={item.id}
-                className={`rounded-2xl border p-4 ${item.done ? 'border-emerald-200 bg-emerald-50/80' : index === 0 || executionTimeline[index - 1]?.done ? 'border-teal-200 bg-teal-50/70' : 'border-slate-200 bg-white/55'}`}
+                className="rounded-2xl border border-slate-200 bg-white/55 p-4"
               >
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div>
                     <p className="text-[11px] font-black uppercase tracking-[0.16em] text-slate-500">{item.label}</p>
                     <p className="mt-1 text-sm font-bold text-slate-900">{index + 1}. {item.title}</p>
                   </div>
-                  <span className={`rounded-full px-3 py-1 text-[11px] font-black uppercase tracking-[0.14em] ${item.done ? 'bg-emerald-600 text-white' : 'bg-slate-200 text-slate-700'}`}>
-                    {item.done ? 'done' : 'next'}
+                  <span className="rounded-full bg-slate-200 px-3 py-1 text-[11px] font-black uppercase tracking-[0.14em] text-slate-700">
+                    static
                   </span>
                 </div>
                 <p className="mt-2 text-xs font-medium text-on-surface-variant">{item.details}</p>
-                {item.href ? (
-                  <a href={item.href} target="_blank" rel="noreferrer" className="mt-3 inline-block text-xs font-bold text-primary">
-                    View on explorer
-                  </a>
-                ) : null}
               </div>
             ))}
           </div>
@@ -1236,11 +1331,13 @@ export function StrategyPage() {
             <p className="mt-2 text-sm font-medium text-on-surface-variant">
               Strategy wallet: {shortenAddress(activeWalletAddress)} | Treasury Safe: {shortenAddress(TREASURY_SAFE_ADDRESS)}
             </p>
-            <p className="mt-2 text-xs font-semibold text-on-surface-variant">
-              {connectionsQuery.isPending
-                ? 'Checking available lanes...'
-                : `${connections.length} connection(s) available between the selected chains.`}
-            </p>
+              <p className="mt-2 text-xs font-semibold text-on-surface-variant">
+                {connectionsQuery.isPending
+                  ? 'Checking available lanes...'
+                  : connectionsQuery.error
+                    ? 'Lane check timed out. You can still continue and retry this lookup later.'
+                    : `${connections.length} connection(s) available between the selected chains.`}
+              </p>
             {!connectedWalletAddress ? (
               <p className="mt-2 text-xs font-semibold text-on-surface-variant">
                 Wallet not connected. Using demo address for LI.FI requests.

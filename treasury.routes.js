@@ -13,6 +13,8 @@ const LIFI_TIMEOUT_MS = Number(process.env.LIFI_TIMEOUT_MS || 20_000);
 const LIFI_API_KEY = process.env.LIFI_API_KEY || '';
 const DEFAULT_TREASURY_ADDRESS = (process.env.SAFE_ADDRESS || '').trim();
 const SAFE_CHAIN_ID = BigInt(process.env.SAFE_CHAIN_ID || process.env.SNAPSHOT_CHAIN_ID || '8453');
+const UPSTREAM_RETRYABLE_STATUS = new Set([408, 429, 500, 502, 503, 504, 530]);
+const UPSTREAM_MAX_RETRIES = Number(process.env.LIFI_UPSTREAM_RETRIES || 2);
 
 const Safe = (SafeProtocolKit.default ?? SafeProtocolKit);
 const buildSignatureBytes = SafeProtocolKit.buildSignatureBytes;
@@ -97,30 +99,51 @@ function toQueryString(query = {}) {
   return text ? `?${text}` : '';
 }
 
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 async function fetchJson(url, init) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), LIFI_TIMEOUT_MS);
+  let attempt = 0;
 
-  try {
-    const response = await fetch(url, {
-      ...init,
-      signal: controller.signal,
-      headers: {
-        accept: 'application/json',
-        ...(LIFI_API_KEY ? {'x-lifi-api-key': LIFI_API_KEY} : {}),
-        ...(init?.headers ?? {}),
-      },
-    });
+  while (true) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), LIFI_TIMEOUT_MS);
 
-    const payload = await response.json().catch(() => ({}));
-    if (!response.ok) {
-      const message = typeof payload?.message === 'string' ? payload.message : `Request failed (${response.status})`;
-      throw new Error(message);
+    try {
+      const response = await fetch(url, {
+        ...init,
+        signal: controller.signal,
+        headers: {
+          accept: 'application/json',
+          ...(LIFI_API_KEY ? {'x-lifi-api-key': LIFI_API_KEY} : {}),
+          ...(init?.headers ?? {}),
+        },
+      });
+
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        const message = typeof payload?.message === 'string' ? payload.message : `Request failed (${response.status})`;
+        if (UPSTREAM_RETRYABLE_STATUS.has(response.status) && attempt < UPSTREAM_MAX_RETRIES) {
+          attempt += 1;
+          await sleep(400 * attempt);
+          continue;
+        }
+
+        throw new Error(message);
+      }
+
+      return payload;
+    } catch (error) {
+      if (attempt >= UPSTREAM_MAX_RETRIES) {
+        throw error;
+      }
+
+      attempt += 1;
+      await sleep(400 * attempt);
+    } finally {
+      clearTimeout(timer);
     }
-
-    return payload;
-  } finally {
-    clearTimeout(timer);
   }
 }
 
@@ -505,6 +528,33 @@ async function createPendingSafeProposal(safePayload) {
   };
 }
 
+async function getPendingSafeProposalStatus(safeTxHash) {
+  if (!safeTxHash) {
+    throw new Error('Missing safeTxHash');
+  }
+
+  const txServiceBaseUrl = getSafeServiceBaseUrl();
+  const payload = await fetchJson(`${txServiceBaseUrl}/v1/multisig-transactions/${safeTxHash}/`, {
+    headers: {
+      ...(process.env.SAFE_API_KEY ? {'x-api-key': process.env.SAFE_API_KEY} : {}),
+    },
+  });
+
+  return {
+    safeTxHash,
+    safeAddress: payload.safe || payload.safeAddress || DEFAULT_TREASURY_ADDRESS,
+    nonce: typeof payload.nonce === 'number' ? payload.nonce : Number(payload.nonce || 0) || undefined,
+    confirmationsSubmitted: Array.isArray(payload.confirmations) ? payload.confirmations.length : Number(payload.confirmationsSubmitted || 0) || 0,
+    confirmationsRequired: typeof payload.confirmationsRequired === 'number'
+      ? payload.confirmationsRequired
+      : Number(payload.confirmationsRequired || 0) || undefined,
+    executed: Boolean(payload.isExecuted ?? payload.executedAt),
+    trusted: typeof payload.trusted === 'boolean' ? payload.trusted : undefined,
+    proposer: payload.proposer || payload.submittedBy || undefined,
+    submissionDate: payload.submissionDate || payload.created || undefined,
+  };
+}
+
 router.get('/treasury/report', async (req, res) => {
   const requestedAddress = typeof req.query.address === 'string' ? req.query.address.trim() : '';
   const address = requestedAddress || DEFAULT_TREASURY_ADDRESS;
@@ -554,6 +604,28 @@ router.post('/treasury/automation/proposals', async (req, res) => {
     res.status(502).json({
       message: error instanceof Error ? error.message : 'Failed to create pending Safe proposal',
       code: 'SAFE_PROPOSAL_FAILED',
+    });
+  }
+});
+
+router.get('/treasury/automation/proposals/:safeTxHash', async (req, res) => {
+  const safeTxHash = typeof req.params.safeTxHash === 'string' ? req.params.safeTxHash.trim() : '';
+
+  if (!safeTxHash) {
+    res.status(400).json({message: 'Missing safeTxHash', code: 'SAFE_TX_HASH_REQUIRED'});
+    return;
+  }
+
+  try {
+    const proposal = await getPendingSafeProposalStatus(safeTxHash);
+    res.json({
+      ok: true,
+      proposal,
+    });
+  } catch (error) {
+    res.status(502).json({
+      message: error instanceof Error ? error.message : 'Failed to load Safe proposal status',
+      code: 'SAFE_PROPOSAL_STATUS_FAILED',
     });
   }
 });
